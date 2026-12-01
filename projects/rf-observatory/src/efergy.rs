@@ -10,11 +10,8 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use crate::dsp::{Iq16, SensorChannel};
-use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
 use crate::spectrum::CENTER_GUARD_HZ;
-use crate::{
-    MAX_CENTER_HZ, MAX_SAMPLES, MIN_CENTER_HZ, SAMPLE_RATE, file_pin, private_output, receiver,
-};
+use crate::{MAX_SAMPLES, SAMPLE_RATE, file_pin, private_output, receiver};
 
 /// Initial receive channel for the e2 Classic FSK format.
 pub(crate) const DEFAULT_CHANNEL_HZ: u64 = 433_550_000;
@@ -105,9 +102,7 @@ pub(crate) struct Channel {
 impl Channel {
     /// Whether the channel fits the labeled passband and clears the sweep DC guard.
     pub(crate) fn is_covered(self) -> bool {
-        let readbacks = (MIN_CENTER_HZ - ACQUISITION_CENTER_TOLERANCE_HZ)
-            ..=(MAX_CENTER_HZ + ACQUISITION_CENTER_TOLERANCE_HZ);
-        if !readbacks.contains(&self.center_hz) || self.channel_hz == 0 {
+        if !receiver::valid_center_readback(self.center_hz) || self.channel_hz == 0 {
             return false;
         }
         let offset = self.center_hz.abs_diff(self.channel_hz);

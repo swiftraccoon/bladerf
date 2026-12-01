@@ -104,6 +104,7 @@ struct FollowUpPlan<'a> {
 pub(crate) fn print_follow_up(args: FollowUpArgs, stop: &AtomicBool) -> Result<()> {
     let batch = admission::Batch::open(&args.input, false)?;
     let targets: Vec<_> = routes(&batch, &args.protocols, ChannelScope::Requested, false)
+        .rows
         .into_iter()
         .filter_map(|route| route.tune.is_none().then_some(route.channel))
         .collect();
@@ -329,6 +330,7 @@ struct CaptureRow<'a> {
 struct ScopeReport {
     channel_scope: ChannelScope,
     eligible_channel_count: usize,
+    skipped_channel_visits: usize,
     planned_decoder_attempt_count: usize,
 }
 
@@ -372,13 +374,11 @@ struct Identification<'a> {
     overall_state: OverallState,
     #[serde(flatten)]
     source_receipt: SourceReceipt<'a>,
-    lower_hz: u64,
-    upper_hz: u64,
+    requested_spectrum: &'a bladerf_sweep::RequestedSpectrum,
     requested_protocols: &'a [Protocol],
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     all_visits: bool,
     #[serde(flatten)]
-    eligible_scope: Option<ScopeReport>,
+    scope: ScopeReport,
     programs: Vec<&'a ProgramProvenance>,
     captures: Vec<CaptureRow<'a>>,
     results: Vec<ResultRow<'a>>,
@@ -397,8 +397,7 @@ struct Preview<'a> {
     operation: &'static str,
     #[serde(flatten)]
     source_receipt: SourceReceipt<'a>,
-    lower_hz: u64,
-    upper_hz: u64,
+    requested_spectrum: &'a bladerf_sweep::RequestedSpectrum,
     requested_protocols: &'a [Protocol],
     all_visits: bool,
     #[serde(flatten)]
@@ -420,7 +419,8 @@ struct Preview<'a> {
 pub(crate) fn run(args: Args, stop: &AtomicBool) -> Result<Option<(PathBuf, OverallState)>> {
     let batch = admission::Batch::open(&args.input, args.series)?;
     let receipt = &batch.passes[0].sweep.receipt;
-    let routes = routes(&batch, &args.protocols, args.channel_scope, args.all_visits);
+    let selection = routes(&batch, &args.protocols, args.channel_scope, args.all_visits);
+    let routes = selection.rows;
     let attempts = count_attempts(&routes);
     ensure!(
         attempts <= usize::from(args.max_attempts),
@@ -451,6 +451,7 @@ pub(crate) fn run(args: Args, stop: &AtomicBool) -> Result<Option<(PathBuf, Over
     }
     let scope = ScopeReport {
         channel_scope: args.channel_scope,
+        skipped_channel_visits: selection.skipped_channel_visits,
         eligible_channel_count: routes
             .iter()
             .filter_map(|route| route.tune.map(|_| route.channel))
@@ -469,11 +470,10 @@ pub(crate) fn run(args: Args, stop: &AtomicBool) -> Result<Option<(PathBuf, Over
             "sweep identification planning interrupted"
         );
         let preview = Preview {
-            schema_version: 1,
+            schema_version: 2,
             operation: "plan_saved_sweep_identification",
             source_receipt,
-            lower_hz: receipt.lower_hz,
-            upper_hz: receipt.upper_hz,
+            requested_spectrum: &batch.passes[0].sweep.spectrum,
             requested_protocols: &args.protocols,
             all_visits: args.all_visits,
             scope,
@@ -499,9 +499,6 @@ pub(crate) fn run(args: Args, stop: &AtomicBool) -> Result<Option<(PathBuf, Over
         return Ok(None);
     }
 
-    let eligible_scope =
-        (args.channel_scope == ChannelScope::Eligible || args.series || args.all_visits)
-            .then_some(scope);
     let programs = Programs::resolve(&routes, &args)?;
     let mut captures = BTreeMap::new();
     for visit in visits {
@@ -617,8 +614,11 @@ pub(crate) fn run(args: Args, stop: &AtomicBool) -> Result<Option<(PathBuf, Over
         &output,
         "identification.json",
         &Identification {
-            schema_version: 1,
-            operation: match (args.series, receipt.is_targeted()) {
+            schema_version: 2,
+            operation: match (
+                args.series,
+                receipt.request.operation == bladerf_sweep::CompletedOperation::Targeted,
+            ) {
                 (false, false) => "identify_saved_sweep",
                 (false, true) => "identify_targeted_rf_sweep",
                 (true, false) => "identify_saved_sweep_series",
@@ -626,11 +626,10 @@ pub(crate) fn run(args: Args, stop: &AtomicBool) -> Result<Option<(PathBuf, Over
             },
             overall_state,
             source_receipt,
-            lower_hz: receipt.lower_hz,
-            upper_hz: receipt.upper_hz,
+            requested_spectrum: &batch.passes[0].sweep.spectrum,
             requested_protocols: &args.protocols,
             all_visits: args.all_visits,
-            eligible_scope,
+            scope,
             programs: identities,
             captures: captures
                 .iter()

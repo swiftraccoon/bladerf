@@ -34,7 +34,7 @@ read, including the final read. A late read fails before file publication.
 
 ## Persistent receive sweeps
 
-The [RF observatory sweep](../../../projects/rf-observatory/docs/guide.md#sweep-a-frequency-range)
+The [RF observatory sweep](../../../projects/rf-observatory/docs/sweeps.md#sweep-a-frequency-range)
 uses `capture-sweep` to run up to 500 strictly increasing integer-hertz centers
 on one open stock-image receiver at 20 MSps. Each dwell can save up to ten
 seconds of IQ. The native command accepts repeated `--center-hz` flags and
@@ -106,7 +106,7 @@ queued payload and memory use for the same 32 transfers.
 120 segments per run. Each slot holds about 80 MB. A cooperating consumer can
 free slots by removing only surveyed IQ files. Capture stops before staging
 another file if every slot is occupied.
-The rolling monitor's `--retire-prefix` mode checks the durable `retired.json`
+The rolling monitor's `--retire-prefix` mode checks the durable schema 2 `retired.json`
 in the capture directory's parent and accepts up to 3,600 segments in finite runs.
 With `--until-finished`, an empty `finish` file in that parent requests
 a witnessed final segment and writer drain.

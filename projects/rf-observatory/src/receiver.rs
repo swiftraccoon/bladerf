@@ -94,7 +94,14 @@ impl SampleTiming {
 }
 
 /// Maximum error between requested and read-back hosted acquisition centers.
-pub(crate) const ACQUISITION_CENTER_TOLERANCE_HZ: u64 = 10;
+pub(crate) use bladerf_sweep::CENTER_TOLERANCE_HZ as ACQUISITION_CENTER_TOLERANCE_HZ;
+
+/// Whether a measured tuner center can result from a supported frequency request.
+pub(crate) fn valid_center_readback(center_hz: u64) -> bool {
+    ((crate::MIN_CENTER_HZ - ACQUISITION_CENTER_TOLERANCE_HZ)
+        ..=(crate::MAX_CENTER_HZ + ACQUISITION_CENTER_TOLERANCE_HZ))
+        .contains(&center_hz)
+}
 
 pub(crate) const ACQUISITION_SIDECAR_LIMIT: u64 = 64 * 1024;
 
@@ -226,7 +233,10 @@ pub(crate) fn validate_acquisition_metadata(
         metadata.fpga_version = None;
         metadata.required_fpga_version = None;
     }
-    chrono::DateTime::parse_from_rfc3339(&metadata.started_utc)?;
+    time::OffsetDateTime::parse(
+        &metadata.started_utc,
+        &time::format_description::well_known::Rfc3339,
+    )?;
     Ok(metadata)
 }
 

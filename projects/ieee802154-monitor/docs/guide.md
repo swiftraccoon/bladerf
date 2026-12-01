@@ -118,6 +118,10 @@ any FCS or MAC-field claim.
 
 ## Inspect demodulator candidates
 
+Pass the direct path to a regular candidate archive. All three archive readers
+check record lengths and chip ordering as they hash the source. They recheck
+file identity and extent before publishing the summary.
+
 The file-only demodulator writes every PSDU candidate, including failed-FCS
 candidates, to a bounded versioned archive. Inspect such an archive without
 opening a radio or network socket:
@@ -160,6 +164,11 @@ The inspector computes the IEEE 802.15.4 reflected CRC-16 independently using
 polynomial `0x8408`, initialization zero and no final XOR. Every candidate is
 classified in `packets.jsonl`; only full PSDUs whose trailing little-endian FCS
 matches are copied to nanosecond-resolution classic PCAP with DLT 195.
+Each validated JSONL record also carries the complete on-air bytes, including
+FCS, in `validated_psdu_hex`. For an unsecured data frame with complete
+addressing and no header information elements, `data_payload_offset` locates
+the payload in bytes from the start of the PSDU. Its end precedes the two FCS
+bytes. Other frame layouts retain the complete validated PSDU for inspection.
 `summary.json` reports counts, limits and hashes. All three files use synchronized
 `.partial` staging names and no-replace hard-link publication in a new private
 directory. Publication is sequential rather than an all-files transaction:

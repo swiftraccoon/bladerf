@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use chrono::{SecondsFormat, Utc};
 use clap::Args;
 use num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use soapysdr::{Device, Direction::Rx, Format, RxReadMetadata, RxStream, StreamSample};
+use time::{UtcDateTime, macros::format_description};
 
 use self::segment_stream::{
     ReadBlock, SAMPLE_PERIOD_NS, SegmentEvent, SegmentPlan, stream_segments,
@@ -645,7 +645,10 @@ fn capture_metadata(
         num_samples: count,
         duration_seconds: count as f64 / rate.0,
         discarded_initial_samples: (discard_initial_samples > 0).then_some(discard_initial_samples),
-        started_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
+        started_utc: UtcDateTime::now().format(format_description!(
+            version = 2,
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        ))?,
         timestamp_note: "Host wall-clock before RX enable, not a hardware timestamp".into(),
         continuity_note:
             "Untimestamped SC16_Q11 output does not certify absence of dropped samples".into(),

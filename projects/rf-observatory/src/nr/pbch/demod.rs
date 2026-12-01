@@ -331,6 +331,7 @@ mod tests {
                             "ssb_index": 7 % l_max,
                             "common_subcarrier_spacing_hz": 30_000,
                             "k_ssb": 11,
+                            "sib1_associated": true,
                             "dmrs_type_a_position": 2,
                             "pdcch_config_sib1": {"control_resource_set_zero": 5, "search_space_zero": 11},
                             "cell_barred": false,

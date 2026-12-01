@@ -18,10 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::{UtcDateTime, format_description::well_known::Rfc3339};
 
 use crate::transport;
 
@@ -1058,7 +1058,7 @@ fn write_failure_report(
         &serde_json::json!({
             "schema_version": 1,
             "started_utc": started,
-            "finished_utc": Utc::now().to_rfc3339(),
+            "finished_utc": UtcDateTime::now().format(&Rfc3339)?,
             "error": format!("{error:#}"),
             "stock_restore_attempted": true,
             "stock_restore_verified": restore_verified,
@@ -1104,7 +1104,7 @@ fn publish_terminal(
     let session = serde_json::json!({
         "schema_version": 1,
         "started_utc": started,
-        "finished_utc": Utc::now().to_rfc3339(),
+        "finished_utc": UtcDateTime::now().format(&Rfc3339)?,
         "profile_id": PROFILE_ID,
         "manifest_sha256": prepared.manifest_sha256,
         "blade_rf_cli_sha256": prepared.cli_sha256,
@@ -1226,7 +1226,7 @@ pub(crate) fn capture(root: &Path, args: CaptureArgs, stop: &AtomicBool) -> Resu
         "custom FPGA session interrupted before device access"
     );
     let mut fallback = RestoreFallback::new(restore_invocation.clone());
-    let started = Utc::now().to_rfc3339();
+    let started = UtcDateTime::now().format(&Rfc3339)?;
     let mut runner = ProcessRunner;
     let execution = execute_with_runner(
         &mut runner,

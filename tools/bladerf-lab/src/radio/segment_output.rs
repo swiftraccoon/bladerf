@@ -190,7 +190,7 @@ fn retired_prefix(output: &Path, published: usize) -> Result<usize> {
     let checkpoint: RetiredPrefix =
         serde_json::from_slice(&bytes).context("parse segment retirement checkpoint")?;
     ensure!(
-        checkpoint.schema_version == 1
+        checkpoint.schema_version == 2
             && checkpoint.operation == "rolling_rx1_retired_prefix"
             && checkpoint.retired_segments <= published,
         "invalid segment retirement checkpoint"
@@ -319,7 +319,7 @@ mod tests {
         fs::write(
             root.join("retired.json"),
             serde_json::to_vec(&json!({
-                "schema_version": 1,
+                "schema_version": 2,
                 "operation": "rolling_rx1_retired_prefix",
                 "retired_segments": count,
                 "extra": "allowed",

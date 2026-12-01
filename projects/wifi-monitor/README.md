@@ -19,7 +19,7 @@ Use the recording's actual center frequency and a new output directory.
 
 ## Guides
 
-- [Capture, survey and repeated monitoring](docs/guide.md#capture-and-inspect)
-- [Saved-IQ replay, including HE20 and VHT20](docs/guide.md#replay-saved-iq)
-- [Output formats and failure behavior](docs/guide.md#outputs-and-failure-handling)
-- [Decoder coverage](docs/guide.md#decoder-coverage)
+- [Capture, survey and repeated monitoring](docs/monitoring.md#capture-and-inspect)
+- [Saved-IQ replay, including HE20 and VHT20](docs/replay.md#replay-saved-iq)
+- [Output formats and failure behavior](docs/evidence.md#outputs-and-failure-handling)
+- [Decoder coverage](docs/evidence.md#decoder-coverage)

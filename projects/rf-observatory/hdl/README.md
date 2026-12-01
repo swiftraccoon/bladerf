@@ -19,6 +19,6 @@ Use a new output directory for each run.
 ## Guides
 
 - [Streaming and wire contracts](../docs/gateware.md#numeric-and-streaming-contract)
-- [Quartus build procedure](../docs/gateware.md#quartus-baseline-and-custom-image-build)
-- [Verification coverage](../docs/gateware.md#verification-and-its-limits)
-- [Guarded Profile-2 capture](../docs/guide.md#guarded-profile-2-ram-capture)
+- [Quartus build procedure](../docs/fpga-build.md#quartus-baseline-and-custom-image-build)
+- [Verification coverage](../docs/fpga-build.md#verification-and-its-limits)
+- [Guarded Profile-2 capture](../docs/fpga-capture.md#guarded-profile-2-ram-capture)

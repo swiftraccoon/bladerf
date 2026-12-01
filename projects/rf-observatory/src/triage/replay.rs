@@ -1,6 +1,9 @@
 //! Plan and replay selected protocols from one admitted capture.
 
+mod analyzers;
+mod execution;
 pub(crate) mod preflight;
+mod reports;
 pub(super) mod shared;
 
 use std::io::{self, Write};
@@ -16,11 +19,9 @@ use crate::lora::bank::Profile;
 use crate::lte::raster::{DEFAULT_ANALYSIS_SAMPLES, MAX_PREFIX_SAMPLES};
 use crate::morse::Profile as MorseProfile;
 use crate::nr::{self, Profile as NrProfile};
-use crate::ook::DEFAULT_RETAINED_TRANSMISSIONS;
 use crate::private_output::publish_json_file;
 use crate::rs41::raster::Bounds as Rs41Bounds;
 use crate::signal_profile::{self, LteRange, SignalProfile};
-use crate::{ais, dect, dmr, efergy, halow, rs41, scm, tpms, uat, wh51, ws90};
 
 use super::admission::CompletedCapture;
 use super::channel_sweep::{self, Protocol};
@@ -42,13 +43,10 @@ const IQ_SAMPLE_BYTES: u64 = 4;
 pub(crate) struct Args {
     /// Directory containing a completed sweep or sweep series.
     capture_directory: PathBuf,
-    /// Read the capture as a repeated sweep series.
-    #[arg(long)]
-    series: bool,
     /// Versioned decoder selections shared with sweep capture planning.
     #[arg(long, conflicts_with_all = ["aprs_channel_hz", "ais_channel_hz", "dmr_channel_hz", "dmr_raster_hz", "dect_channel_hz", "halow_channel_hz", "scm_channel_hz", "scm_plus_channel_hz", "adsb", "uat", "lora_profile",
-        "lte_range_hz", "lte_pbch", "nr_profile", "nr_raster", "nr_raster_hz",
-        "nr_scs_hz", "nr_pbch", "rds_channel_hz", "rds_raster_hz", "morse_profile",
+        "lte_range_hz", "lte_pbch", "lte_sib1", "lte_paging", "lte_system_information", "nr_profile", "nr_raster", "nr_raster_hz",
+        "nr_scs_hz", "nr_pbch", "nr_sib1", "nr_paging", "nr_system_information", "rds_channel_hz", "rds_raster_hz", "morse_profile",
         "ook_channel_hz", "efergy_channel_hz", "wh51_channel_hz", "ws90_channel_hz", "tpms_channel_hz",
         "rs41_channel_hz", "rs41_raster_hz"])]
     signal_profile: Option<PathBuf>,
@@ -71,7 +69,26 @@ pub(crate) struct Args {
     output: Option<PathBuf>,
 }
 
-#[derive(Debug, clap::Args)]
+impl Args {
+    /// Configure shared offline replay from a versioned signal profile.
+    pub(crate) fn from_profile_file(
+        capture_directory: PathBuf,
+        signal_profile: PathBuf,
+        output: PathBuf,
+    ) -> Self {
+        Self {
+            capture_directory,
+            signal_profile: Some(signal_profile),
+            selection: Selection::default(),
+            limits: ReplayLimits::default(),
+            share_iq: true,
+            plan_only: false,
+            output: Some(output),
+        }
+    }
+}
+
+#[derive(Debug, Default, clap::Args)]
 struct Selection {
     /// APRS channel in hertz. Repeat for additional channels.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -112,6 +129,15 @@ struct Selection {
     /// Verify public LTE broadcast information for the selected LTE carriers.
     #[arg(long, requires = "lte_range_hz")]
     lte_pbch: bool,
+    /// Decode SIB1 for PBCH-confirmed LTE cells.
+    #[arg(long, requires = "lte_range_hz")]
+    lte_sib1: bool,
+    /// Blind-search count-only LTE paging/RAR metadata.
+    #[arg(long, requires = "lte_range_hz")]
+    lte_paging: bool,
+    /// Decode SIB1-scheduled later LTE system information.
+    #[arg(long, requires = "lte_range_hz")]
+    lte_system_information: bool,
     /// NR synchronization profile as SS_REF_HZ:SCS_KHZ. Repeat for additional profiles.
     #[arg(long, conflicts_with = "nr_raster", value_name = "SS_REF_HZ:SCS_KHZ", value_parser = NrProfile::parse)]
     nr_profile: Vec<NrProfile>,
@@ -120,6 +146,15 @@ struct Selection {
     /// Verify public NR broadcast blocks with the selected NR profiles.
     #[arg(long)]
     nr_pbch: bool,
+    /// Decode SIB1 for PBCH-confirmed NR cells.
+    #[arg(long)]
+    nr_sib1: bool,
+    /// Blind-search count-only NR paging/RAR metadata.
+    #[arg(long)]
+    nr_paging: bool,
+    /// Decode SIB1-scheduled later NR system information.
+    #[arg(long)]
+    nr_system_information: bool,
     /// Broadcast FM station center in hertz. Repeat for additional stations.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     rds_channel_hz: Vec<u64>,
@@ -153,69 +188,45 @@ struct Selection {
     rs41_raster_hz: Option<Rs41Bounds>,
 }
 
-impl Selection {
-    fn from_profile(profile: SignalProfile) -> (Self, String) {
-        let SignalProfile {
-            sha256,
-            aprs_channel_hz,
-            ais_channel_hz,
-            dmr_channel_hz,
-            dmr_raster_hz,
-            dect_channel_hz,
-            halow_channel_hz,
-            scm_channel_hz,
-            scm_plus_channel_hz,
-            adsb,
-            uat,
-            lora_profile,
-            lte_range_hz,
-            lte_pbch,
-            nr_profile,
-            nr_raster_hz,
-            nr_scs_hz,
-            nr_pbch,
-            rds_channel_hz,
-            morse_profile,
-            ook_channel_hz,
-            efergy_channel_hz,
-            wh51_channel_hz,
-            ws90_channel_hz,
-            tpms_channel_hz,
-            rs41_channel_hz,
-            rs41_raster_hz,
-            ..
-        } = profile;
-        (
-            Self {
-                aprs_channel_hz,
-                ais_channel_hz,
-                dmr_channel_hz,
-                dmr_raster_hz,
-                dect_channel_hz,
-                halow_channel_hz,
-                scm_channel_hz,
-                scm_plus_channel_hz,
-                adsb,
-                uat,
-                lora_profile,
-                lte_range_hz,
-                lte_pbch,
-                nr_profile,
-                nr_raster: nr_sweep::RasterArgs::from_profile(nr_raster_hz, nr_scs_hz),
-                nr_pbch,
-                rds_channel_hz,
-                rds_raster_hz: None,
-                morse_profile,
-                ook_channel_hz,
-                efergy_channel_hz,
-                wh51_channel_hz,
-                ws90_channel_hz,
-                tpms_channel_hz,
-                rs41_channel_hz,
-                rs41_raster_hz,
-            },
-            sha256,
-        )
+impl From<&SignalProfile> for Selection {
+    fn from(profile: &SignalProfile) -> Self {
+        Self {
+            aprs_channel_hz: profile.aprs_channel_hz.clone(),
+            ais_channel_hz: profile.ais_channel_hz.clone(),
+            dmr_channel_hz: profile.dmr_channel_hz.clone(),
+            dmr_raster_hz: profile.dmr_raster_hz,
+            dect_channel_hz: profile.dect_channel_hz.clone(),
+            halow_channel_hz: profile.halow_channel_hz.clone(),
+            scm_channel_hz: profile.scm_channel_hz.clone(),
+            scm_plus_channel_hz: profile.scm_plus_channel_hz.clone(),
+            adsb: profile.adsb,
+            uat: profile.uat,
+            lora_profile: profile.lora_profile.clone(),
+            lte_range_hz: profile.lte_range_hz,
+            lte_pbch: profile.lte_pbch,
+            lte_sib1: profile.lte_sib1,
+            lte_paging: profile.lte_paging,
+            lte_system_information: profile.lte_system_information,
+            nr_profile: profile.nr_profile.clone(),
+            nr_pbch: profile.nr_pbch,
+            nr_sib1: profile.nr_sib1,
+            nr_paging: profile.nr_paging,
+            nr_system_information: profile.nr_system_information,
+            rds_channel_hz: profile.rds_channel_hz.clone(),
+            morse_profile: profile.morse_profile.clone(),
+            ook_channel_hz: profile.ook_channel_hz,
+            efergy_channel_hz: profile.efergy_channel_hz,
+            wh51_channel_hz: profile.wh51_channel_hz,
+            ws90_channel_hz: profile.ws90_channel_hz,
+            tpms_channel_hz: profile.tpms_channel_hz,
+            rs41_channel_hz: profile.rs41_channel_hz,
+            rs41_raster_hz: profile.rs41_raster_hz,
+            nr_raster: nr_sweep::RasterArgs::from_profile(
+                profile.nr_raster_hz,
+                profile.nr_scs_hz.clone(),
+            ),
+            rds_raster_hz: None,
+        }
     }
 }
 
@@ -326,6 +337,12 @@ struct Preview<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     lte_pbch: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    lte_sib1: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lte_paging: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lte_system_information: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     nr_pbch_max_observations_per_profile: Option<usize>,
     analyzers: Vec<AnalyzerWork>,
 }
@@ -349,50 +366,8 @@ struct Report<'a> {
     signal_profile_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_iq: Option<shared::Work>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aprs: Option<aprs_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ais: Option<channel_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dmr: Option<channel_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dmr_raster: Option<dmr_raster::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dect: Option<channel_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    halow: Option<channel_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scm: Option<channel_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scm_plus: Option<channel_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adsb: Option<adsb_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    uat: Option<channel_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lora: Option<lora_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lte: Option<lte_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    nr: Option<nr_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rds: Option<rds_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    morse: Option<morse_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ook: Option<ook_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    efergy: Option<sensor_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wh51: Option<sensor_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ws90: Option<sensor_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tpms: Option<sensor_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rs41: Option<sensor_sweep::Report<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rs41_raster: Option<rs41_raster::Report<'a>>,
+    #[serde(flatten)]
+    analyzers: reports::Reports<'a>,
 }
 
 /// Run selected offline analyzers and publish one source-bound report.
@@ -404,17 +379,21 @@ struct Report<'a> {
 /// # Errors
 /// Fails for missing selections, invalid or changed inputs, exceeded budgets,
 /// analysis errors, interruption or report publication failure.
-pub(crate) fn run(root: &Path, mut args: Args, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn run(
+    root: &Path,
+    kind: crate::identify::SweepKind,
+    mut args: Args,
+    stop: &AtomicBool,
+) -> Result<()> {
     check_stop(stop)?;
     let signal_profile_sha256 = if let Some(path) = args.signal_profile.take() {
-        let profile = signal_profile::read(&path)?;
+        let profile = signal_profile::read(&root.join(path))?;
         ensure!(
             profile.lora_packet_profile.is_empty(),
             "LoRa packet profiles require decode-lora-sweep --signal-profile or sweep --replay"
         );
-        let (selection, sha256) = Selection::from_profile(profile);
-        args.selection = selection;
-        Some(sha256)
+        args.selection = Selection::from(&profile);
+        Some(profile.sha256)
     } else {
         args.selection.rds_channel_hz = rds_sweep::select_stations(
             std::mem::take(&mut args.selection.rds_channel_hz),
@@ -424,7 +403,7 @@ pub(crate) fn run(root: &Path, mut args: Args, stop: &AtomicBool) -> Result<()> 
     };
     args.capture_directory = root.join(args.capture_directory);
     args.output = args.output.map(|output| root.join(output));
-    run_resolved(args, signal_profile_sha256, stop)
+    run_resolved(args, kind.is_series(), signal_profile_sha256, stop)
 }
 
 /// Replay a completed capture using the same admitted profile used to plan it.
@@ -442,10 +421,10 @@ pub(crate) fn run_profile(
     limits: ReplayLimits,
     stop: &AtomicBool,
 ) -> Result<()> {
-    let (selection, sha256) = Selection::from_profile(profile);
+    let selection = Selection::from(&profile);
+    let sha256 = profile.sha256;
     let args = Args {
         capture_directory: capture_path.to_path_buf(),
-        series,
         signal_profile: None,
         selection,
         limits,
@@ -453,51 +432,32 @@ pub(crate) fn run_profile(
         plan_only: false,
         output: Some(capture_path.join("replay.json")),
     };
-    run_resolved(args, Some(sha256), stop)
+    run_resolved(args, series, Some(sha256), stop)
 }
 
 fn run_resolved(
     args: Args,
+    series: bool,
     signal_profile_sha256: Option<String>,
     stop: &AtomicBool,
 ) -> Result<()> {
     check_stop(stop)?;
-    let selection = args.selection;
-    let limits = args.limits;
-    ensure!(
-        !selection.nr_pbch || !selection.nr_profile.is_empty() || selection.nr_raster.nr_raster,
-        "--nr-pbch requires --nr-profile or --nr-raster"
-    );
-    let count = [
-        !selection.aprs_channel_hz.is_empty(),
-        !selection.ais_channel_hz.is_empty(),
-        !selection.dmr_channel_hz.is_empty(),
-        selection.dmr_raster_hz.is_some(),
-        !selection.dect_channel_hz.is_empty(),
-        !selection.halow_channel_hz.is_empty(),
-        !selection.scm_channel_hz.is_empty(),
-        !selection.scm_plus_channel_hz.is_empty(),
-        selection.adsb,
-        selection.uat,
-        !selection.lora_profile.is_empty(),
-        selection.lte_range_hz.is_some(),
-        !selection.nr_profile.is_empty() || selection.nr_raster.nr_raster,
-        !selection.rds_channel_hz.is_empty(),
-        !selection.morse_profile.is_empty(),
-        selection.ook_channel_hz.is_some(),
-        selection.efergy_channel_hz.is_some(),
-        selection.wh51_channel_hz.is_some(),
-        selection.ws90_channel_hz.is_some(),
-        selection.tpms_channel_hz.is_some(),
-        selection.rs41_channel_hz.is_some(),
-        selection.rs41_raster_hz.is_some(),
-    ]
-    .into_iter()
-    .filter(|&selected| selected)
-    .count();
-    ensure!(count > 0, "select at least one replay analyzer");
-
-    let capture = CompletedCapture::open(&args.capture_directory, args.series)?;
+    let lte_pbch = args.selection.lte_pbch.then_some(true);
+    let lte_sib1 = args.selection.lte_sib1.then_some(true);
+    let lte_paging = args.selection.lte_paging.then_some(true);
+    let lte_system_information = args.selection.lte_system_information.then_some(true);
+    let nr_pbch_max_observations_per_profile =
+        args.selection.nr_pbch.then_some(nr::PBCH_MAX_OBSERVATIONS);
+    let requests = args.selection.requests()?;
+    let capture = CompletedCapture::open(&args.capture_directory, series)?;
+    let mut analyzers = requests
+        .into_iter()
+        .map(|request| request.prepare(&capture, args.limits, stop))
+        .collect::<Result<Vec<_>>>()?;
+    let shared_iq = args
+        .share_iq
+        .then(|| execution::shared_reads(&mut analyzers, args.plan_only, stop))
+        .transpose()?;
     let passes = capture.passes();
     let source = CaptureScope {
         capture_kind: capture.kind(),
@@ -506,376 +466,11 @@ fn run_resolved(
         pass_count: passes.len(),
         dwell_count: passes.iter().map(|pass| pass.sweep.tunes.len()).sum(),
     };
-    let max_samples_per_dwell = limits.general_prefix();
-    let mut aprs = (!selection.aprs_channel_hz.is_empty())
-        .then(|| {
-            aprs_sweep::prepare(
-                &capture,
-                &selection.aprs_channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut ais = (!selection.ais_channel_hz.is_empty())
-        .then(|| {
-            channel_sweep::prepare(
-                &capture,
-                Protocol::Ais,
-                &selection.ais_channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                ais::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut dmr = (!selection.dmr_channel_hz.is_empty())
-        .then(|| {
-            channel_sweep::prepare(
-                &capture,
-                Protocol::Dmr,
-                &selection.dmr_channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                dmr::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut dmr_raster = selection
-        .dmr_raster_hz
-        .map(|bounds| {
-            dmr_raster::Plan::prepare(
-                &capture,
-                bounds,
-                dmr_raster::Limits {
-                    max_samples_per_dwell,
-                    max_total_samples: limits.max_total_samples,
-                    max_channelized_samples: limits.max_total_channelized_samples,
-                    max_frames: dmr::DEFAULT_RETAINED_FRAMES,
-                },
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut dect = (!selection.dect_channel_hz.is_empty())
-        .then(|| {
-            channel_sweep::prepare(
-                &capture,
-                Protocol::Dect,
-                &selection.dect_channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                dect::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut halow = (!selection.halow_channel_hz.is_empty())
-        .then(|| {
-            channel_sweep::prepare(
-                &capture,
-                Protocol::Halow,
-                &selection.halow_channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                halow::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut scm = (!selection.scm_channel_hz.is_empty())
-        .then(|| {
-            channel_sweep::prepare(
-                &capture,
-                Protocol::Scm,
-                &selection.scm_channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                scm::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut scm_plus = (!selection.scm_plus_channel_hz.is_empty())
-        .then(|| {
-            channel_sweep::prepare(
-                &capture,
-                Protocol::ScmPlus,
-                &selection.scm_plus_channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                scm::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut adsb = selection
-        .adsb
-        .then(|| {
-            adsb_sweep::prepare(
-                &capture,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut uat = selection
-        .uat
-        .then(|| {
-            channel_sweep::prepare(
-                &capture,
-                Protocol::Uat,
-                &[uat::CHANNEL_HZ],
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                uat::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut lora = (!selection.lora_profile.is_empty())
-        .then(|| {
-            lora_sweep::prepare(
-                &capture,
-                &selection.lora_profile,
-                max_samples_per_dwell,
-                limits.max_total_profile_samples,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut lte = selection
-        .lte_range_hz
-        .map(|range| {
-            lte_sweep::prepare(
-                &capture,
-                range.lower_hz,
-                range.upper_hz,
-                limits.lte_prefix(),
-                limits.max_total_channelized_samples,
-                stop,
-            )
-            .map(|plan| plan.with_pbch(selection.lte_pbch))
-        })
-        .transpose()?;
-    let mut rds = (!selection.rds_channel_hz.is_empty())
-        .then(|| {
-            rds_sweep::prepare(
-                &capture,
-                selection.rds_channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_station_samples,
-                stop,
-            )
-        })
-        .transpose()?;
-    let nr_prefix = limits.nr_prefix();
-    let mut nr = if selection.nr_raster.nr_raster {
-        Some(nr_sweep::prepare_raster(
-            &capture,
-            &selection.nr_raster,
-            nr_prefix,
-            limits.max_total_channelized_samples,
-            stop,
-        )?)
-    } else {
-        (!selection.nr_profile.is_empty())
-            .then(|| {
-                nr_sweep::prepare(
-                    &capture,
-                    &selection.nr_profile,
-                    nr_prefix,
-                    limits.max_total_channelized_samples,
-                    stop,
-                )
-            })
-            .transpose()?
-    }
-    .map(|plan| plan.with_pbch(selection.nr_pbch));
-    let mut morse = (!selection.morse_profile.is_empty())
-        .then(|| {
-            morse_sweep::prepare(
-                &capture,
-                &selection.morse_profile,
-                max_samples_per_dwell,
-                limits.max_total_profile_samples,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut ook = selection
-        .ook_channel_hz
-        .map(|channel_hz| {
-            ook_sweep::prepare(
-                &capture,
-                channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                DEFAULT_RETAINED_TRANSMISSIONS,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut efergy = selection
-        .efergy_channel_hz
-        .map(|channel| {
-            sensor_sweep::prepare(
-                &capture,
-                sensor_sweep::Sensor::Efergy,
-                channel,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                efergy::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut wh51 = selection
-        .wh51_channel_hz
-        .map(|channel_hz| {
-            sensor_sweep::prepare(
-                &capture,
-                Sensor::Wh51,
-                channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                wh51::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut ws90 = selection
-        .ws90_channel_hz
-        .map(|channel_hz| {
-            sensor_sweep::prepare(
-                &capture,
-                Sensor::Ws90,
-                channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                ws90::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut tpms = selection
-        .tpms_channel_hz
-        .map(|channel_hz| {
-            sensor_sweep::prepare(
-                &capture,
-                Sensor::Tpms,
-                channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                tpms::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut rs41 = selection
-        .rs41_channel_hz
-        .map(|channel_hz| {
-            sensor_sweep::prepare(
-                &capture,
-                Sensor::Rs41,
-                channel_hz,
-                max_samples_per_dwell,
-                limits.max_total_samples,
-                rs41::DEFAULT_RETAINED_FRAMES,
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut rs41_raster = selection
-        .rs41_raster_hz
-        .map(|bounds| {
-            rs41_raster::Plan::prepare(
-                &capture,
-                bounds,
-                rs41_raster::Limits {
-                    max_samples_per_dwell,
-                    max_total_samples: Some(limits.max_total_samples),
-                    max_channelized_samples: limits.max_total_channelized_samples,
-                    max_frames: rs41::DEFAULT_RETAINED_FRAMES,
-                },
-                stop,
-            )
-        })
-        .transpose()?;
-    let mut shared_plan = args.share_iq.then(shared::Plan::default);
-    let shared_iq = if let Some(plan) = &mut shared_plan {
-        plan.add(aprs.iter().flat_map(aprs_sweep::Plan::requests))?;
-        plan.add_streaming(ais.iter().flat_map(channel_sweep::Plan::requests))?;
-        plan.add_streaming(dmr.iter().flat_map(channel_sweep::Plan::requests))?;
-        plan.add(dmr_raster.iter().flat_map(dmr_raster::Plan::requests))?;
-        plan.add_streaming(dect.iter().flat_map(channel_sweep::Plan::requests))?;
-        plan.add_streaming(halow.iter().flat_map(channel_sweep::Plan::requests))?;
-        plan.add_streaming(scm.iter().flat_map(channel_sweep::Plan::requests))?;
-        plan.add_streaming(scm_plus.iter().flat_map(channel_sweep::Plan::requests))?;
-        plan.add(adsb.iter().flat_map(adsb_sweep::Plan::requests))?;
-        plan.add_streaming(uat.iter().flat_map(channel_sweep::Plan::requests))?;
-        plan.add(lora.iter().flat_map(lora_sweep::Plan::requests))?;
-        plan.add(lte.iter().flat_map(lte_sweep::Plan::requests))?;
-        plan.add(nr.iter().flat_map(nr_sweep::Plan::requests))?;
-        plan.add(rds.iter().flat_map(rds_sweep::Plan::requests))?;
-        plan.add(morse.iter().flat_map(morse_sweep::Plan::requests))?;
-        plan.add_streaming(ook.iter().flat_map(ook_sweep::Plan::requests))?;
-        plan.add_streaming(efergy.iter().flat_map(sensor_sweep::Plan::requests))?;
-        plan.add(wh51.iter().flat_map(sensor_sweep::Plan::requests))?;
-        plan.add(ws90.iter().flat_map(sensor_sweep::Plan::requests))?;
-        plan.add(tpms.iter().flat_map(sensor_sweep::Plan::requests))?;
-        plan.add(rs41.iter().flat_map(sensor_sweep::Plan::requests))?;
-        plan.add(rs41_raster.iter().flat_map(rs41_raster::Plan::requests))?;
-        Some(plan.prepare())
-    } else {
-        None
-    };
     if args.plan_only {
-        let analyzers: Vec<_> = [
-            ("aprs", aprs.as_ref().map(aprs_sweep::Plan::work)),
-            ("ais", ais.as_ref().map(channel_sweep::Plan::work)),
-            ("dmr", dmr.as_ref().map(channel_sweep::Plan::work)),
-            (
-                "dmr_raster",
-                dmr_raster.as_ref().map(dmr_raster::Plan::work),
-            ),
-            (
-                "dmr_raster_source",
-                dmr_raster.as_ref().map(dmr_raster::Plan::source_work),
-            ),
-            ("dect", dect.as_ref().map(channel_sweep::Plan::work)),
-            ("halow", halow.as_ref().map(channel_sweep::Plan::work)),
-            ("scm", scm.as_ref().map(channel_sweep::Plan::work)),
-            ("scm_plus", scm_plus.as_ref().map(channel_sweep::Plan::work)),
-            ("adsb", adsb.as_ref().map(adsb_sweep::Plan::work)),
-            ("uat", uat.as_ref().map(channel_sweep::Plan::work)),
-            ("lora", lora.as_ref().map(lora_sweep::Plan::work)),
-            ("lte", lte.as_ref().map(lte_sweep::Plan::work)),
-            ("nr", nr.as_ref().map(nr_sweep::Plan::work)),
-            ("rds", rds.as_ref().map(rds_sweep::Plan::work)),
-            ("morse", morse.as_ref().map(morse_sweep::Plan::work)),
-            ("ook", ook.as_ref().map(ook_sweep::Plan::work)),
-            ("efergy", efergy.as_ref().map(sensor_sweep::Plan::work)),
-            ("wh51", wh51.as_ref().map(sensor_sweep::Plan::work)),
-            ("ws90", ws90.as_ref().map(sensor_sweep::Plan::work)),
-            ("tpms", tpms.as_ref().map(sensor_sweep::Plan::work)),
-            ("rs41", rs41.as_ref().map(sensor_sweep::Plan::work)),
-            (
-                "rs41_raster",
-                rs41_raster.as_ref().map(rs41_raster::Plan::work),
-            ),
-            (
-                "rs41_raster_source",
-                rs41_raster.as_ref().map(rs41_raster::Plan::source_work),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(analyzer, work)| work.map(|work| AnalyzerWork { analyzer, work }))
-        .collect();
+        let analyzers: Vec<_> = analyzers
+            .iter()
+            .flat_map(analyzers::Analyzer::budget)
+            .collect();
         let total_replayed_iq_samples = analyzers.iter().map(|a| a.work.replayed_iq_samples).sum();
         capture.verify()?;
         check_stop(stop)?;
@@ -887,197 +482,30 @@ fn run_resolved(
             total_replayed_iq_samples,
             total_replayed_iq_bytes: total_replayed_iq_samples * IQ_SAMPLE_BYTES,
             shared_iq,
-            lte_pbch: selection.lte_pbch.then_some(true),
-            nr_pbch_max_observations_per_profile: selection
-                .nr_pbch
-                .then_some(nr::PBCH_MAX_OBSERVATIONS),
+            lte_pbch,
+            lte_sib1,
+            lte_paging,
+            lte_system_information,
+            nr_pbch_max_observations_per_profile,
             analyzers,
         }
         .print();
     }
-    if let Some(plan) = shared_plan {
-        let mut tasks: Vec<_> = [
-            aprs.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            dmr_raster
-                .as_mut()
-                .map(|task| task as &mut dyn shared::Task<'_>),
-            adsb.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            lora.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            lte.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            nr.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            rds.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            morse.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            wh51.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            ws90.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            tpms.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            rs41.as_mut().map(|task| task as &mut dyn shared::Task<'_>),
-            rs41_raster
-                .as_mut()
-                .map(|task| task as &mut dyn shared::Task<'_>),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let mut streamed: Vec<&mut dyn shared::StreamingTask<'_>> = [
-            ais.as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-            dmr.as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-            dect.as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-            halow
-                .as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-            scm.as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-            scm_plus
-                .as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-            uat.as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-            ook.as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-            efergy
-                .as_mut()
-                .map(|task| task as &mut dyn shared::StreamingTask<'_>),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        plan.replay(&mut tasks, &mut streamed, stop)?;
-    }
-    // In shared mode the task cursors are exhausted and only report assembly
-    // remains. Unshared plans stream their pending routes here.
+    let count = analyzers.len();
     let report = Report {
         schema_version: 1,
         operation: "replay_saved_sweep",
         source,
         signal_profile_sha256,
         shared_iq,
-        aprs: aprs.map(|plan| plan.replay(stop)).transpose()?,
-        ais: ais.map(|plan| plan.replay(stop)).transpose()?,
-        dmr: dmr.map(|plan| plan.replay(stop)).transpose()?,
-        dmr_raster: dmr_raster.map(|plan| plan.replay(stop)).transpose()?,
-        dect: dect.map(|plan| plan.replay(stop)).transpose()?,
-        halow: halow.map(|plan| plan.replay(stop)).transpose()?,
-        scm: scm.map(|plan| plan.replay(stop)).transpose()?,
-        scm_plus: scm_plus.map(|plan| plan.replay(stop)).transpose()?,
-        adsb: adsb.map(|plan| plan.replay(stop)).transpose()?,
-        uat: uat.map(|plan| plan.replay(stop)).transpose()?,
-        lora: lora.map(|plan| plan.replay(stop)).transpose()?,
-        lte: lte.map(|plan| plan.replay(stop)).transpose()?,
-        nr: nr.map(|plan| plan.replay(stop)).transpose()?,
-        rds: rds.map(|plan| plan.replay(stop)).transpose()?,
-        morse: morse.map(|plan| plan.replay(stop)).transpose()?,
-        ook: ook.map(|plan| plan.replay(stop)).transpose()?,
-        efergy: efergy.map(|plan| plan.replay(stop)).transpose()?,
-        wh51: wh51.map(|plan| plan.replay(stop)).transpose()?,
-        ws90: ws90.map(|plan| plan.replay(stop)).transpose()?,
-        tpms: tpms.map(|plan| plan.replay(stop)).transpose()?,
-        rs41: rs41.map(|plan| plan.replay(stop)).transpose()?,
-        rs41_raster: rs41_raster.map(|plan| plan.replay(stop)).transpose()?,
+        analyzers: reports::Reports::finish(analyzers, stop)?,
     };
     let output = args.output.context("supply --output for sweep replay")?;
     publish_json_file(&output, &report, || {
         capture.verify()?;
         check_stop(stop)
     })?;
-    if let Some(aprs) = &report.aprs {
-        println!("APRS validated {} AX.25 frames.", aprs.validated_frames());
-    }
-    if let Some(ais) = &report.ais {
-        println!("Validated {} AIS frames.", ais.validated_frames());
-    }
-    if let Some(dmr) = &report.dmr {
-        println!(
-            "DMR validated {} Voice Link Control frames.",
-            dmr.validated_frames()
-        );
-    }
-    if let Some(dmr_raster) = &report.dmr_raster {
-        println!(
-            "Validated {} DMR raster frames.",
-            dmr_raster.validated_frames()
-        );
-    }
-    if let Some(dect) = &report.dect {
-        println!(
-            "DECT validated {} fixed-part identity frames.",
-            dect.validated_frames()
-        );
-    }
-    if let Some(halow) = &report.halow {
-        println!(
-            "Wi-Fi HaLow validated {} S1G beacons.",
-            halow.validated_frames()
-        );
-    }
-    if let Some(scm) = &report.scm {
-        println!("SCM validated {} endpoint frames.", scm.validated_frames());
-    }
-    if let Some(scm_plus) = &report.scm_plus {
-        println!(
-            "SCM+ validated {} endpoint frames.",
-            scm_plus.validated_frames()
-        );
-    }
-    if let Some(adsb) = &report.adsb {
-        println!(
-            "ADS-B validated {} extended squitters.",
-            adsb.validated_frames()
-        );
-    }
-    if let Some(uat) = &report.uat {
-        println!("Validated {} UAT airborne frames.", uat.validated_frames());
-    }
-    if let Some(lora) = &report.lora {
-        println!("LoRa found {} preamble candidates.", lora.candidate_count);
-    }
-    if let Some(lte) = &report.lte {
-        println!("LTE recorded {} cell reports.", lte.cell_reports);
-        if let Some(count) = lte.pbch_cell_reports {
-            println!("Validated public LTE broadcast information for {count} cell reports.");
-        }
-    }
-    if let Some(nr) = &report.nr {
-        println!("NR recorded {} repeated cell reports.", nr.cell_reports);
-        if let Some(count) = nr.pbch_reports {
-            println!("Validated {count} NR PBCH observations.");
-        }
-    }
-    if let Some(rds) = &report.rds {
-        println!("RDS validated {} broadcast groups.", rds.validated_groups());
-    }
-    if let Some(morse) = &report.morse {
-        println!("Resolved {} Morse characters.", morse.resolved_characters());
-    }
-    if let Some(ook) = &report.ook {
-        println!(
-            "Observed {} OOK transmissions.",
-            ook.observed_transmissions()
-        );
-    }
-    if let Some(efergy) = &report.efergy {
-        println!("Validated {} Efergy frames.", efergy.validated_frames());
-    }
-    if let Some(wh51) = &report.wh51 {
-        println!("Validated {} WH51 frames.", wh51.validated_frames());
-    }
-    if let Some(ws90) = &report.ws90 {
-        println!("Validated {} WS90 frames.", ws90.validated_frames());
-    }
-    if let Some(tpms) = &report.tpms {
-        println!("Validated {} TPMS frames.", tpms.validated_frames());
-    }
-    if let Some(rs41) = &report.rs41 {
-        println!("Validated {} RS41 frames.", rs41.validated_frames());
-    }
-    if let Some(rs41_raster) = &report.rs41_raster {
-        println!(
-            "Validated {} RS41 raster frames.",
-            rs41_raster.validated_frames()
-        );
-    }
+    report.analyzers.summarize();
     println!(
         "Completed {count} sweep analyzers. Output: {}",
         output.display()

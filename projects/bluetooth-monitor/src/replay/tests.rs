@@ -5,7 +5,7 @@ use std::io::Write;
 fn replay_patch_check_accepts_later_application_changes() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let source = root.join(Engine::BlueDragon.source());
+    let source = Engine::BlueDragon.source(root).unwrap();
     let app = source.join("crates/app/src/main.rs");
     let reader = source.join("crates/sdr/src/file.rs");
     let patch = root.join(OFFLINE_PATCH);
@@ -38,16 +38,56 @@ fn replay_patch_check_accepts_later_application_changes() {
     .unwrap();
     fs::write(&app, "const MODE: &str = \"upstream\";\n").unwrap();
     fs::write(&reader, "const SAMPLE_SCALE: u8 = 1;\n").unwrap();
-    assert!(check_patch(root).is_err());
+    assert!(check_patch(root, &source).is_err());
 
     fs::write(&app, "const MODE: &str = \"file-replay\";\n").unwrap();
     fs::write(&reader, "const SAMPLE_SCALE: u8 = 16;\n").unwrap();
-    check_patch(root).unwrap();
+    check_patch(root, &source).unwrap();
     fs::write(&app, "const MODE: &str = \"coded-replay\";\n").unwrap();
-    check_patch(root).unwrap();
+    check_patch(root, &source).unwrap();
 
     fs::write(&reader, "const SAMPLE_SCALE: u8 = 8;\n").unwrap();
-    assert!(check_patch(root).is_err());
+    assert!(check_patch(root, &source).is_err());
+}
+
+#[test]
+fn prepared_blue_dragon_source_must_supply_both_patches() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let engine = Engine::BlueDragon;
+    let checkout = engine.source(root)?;
+    let prepared = root.join("build/blue-dragon/source");
+    let executable = root.join("selected-decoder");
+    fs::write(&executable, b"fixture")?;
+    fs::create_dir_all(root.join("patches"))?;
+    assert!(
+        Command::new("git")
+            .current_dir(root)
+            .args(["init", "--quiet", "--template="])
+            .status()?
+            .success()
+    );
+    let reader = "crates/sdr/src/file.rs";
+    let receiver = "receiver.rs";
+    for (patch, file) in [(OFFLINE_PATCH, reader), (engine.patch(), receiver)] {
+        fs::write(
+            root.join(patch),
+            format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-upstream\n+patched\n"),
+        )?;
+        let target = checkout.join(file);
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(target, "patched\n")?;
+    }
+    let select = || crate::decoder(root, Some(&executable), engine);
+    assert_eq!(select()?, executable);
+    fs::create_dir_all(prepared.join("crates/sdr/src"))?;
+    fs::write(prepared.join(receiver), "patched\n")?;
+    assert!(select().unwrap_err().to_string().contains("SC16_Q11"));
+    fs::write(prepared.join(reader), "patched\n")?;
+    assert_eq!(select()?, executable);
+    fs::write(prepared.join(receiver), "upstream\n")?;
+    assert!(select().unwrap_err().to_string().contains("receive-setup"));
+    Ok(())
 }
 
 fn fixture(directory: &Path, values: &[i16], samples: u64) -> PathBuf {

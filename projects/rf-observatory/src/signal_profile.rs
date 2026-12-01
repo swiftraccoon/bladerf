@@ -24,9 +24,21 @@ const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 pub(crate) struct LteRange {
     pub(crate) lower_hz: u64,
     pub(crate) upper_hz: u64,
+    /// Select dwell/carrier pairs that fit all 100 LTE resource blocks.
+    pub(crate) full_bandwidth: bool,
 }
 
 impl LteRange {
+    pub(crate) fn max_offset_hz(self) -> u64 {
+        if self.full_bandwidth {
+            // A 20 MSps recording has 10 MHz each side. The widest occupied
+            // grid is 9 MHz each side; reserve another 100 kHz for RF offset.
+            900_000
+        } else {
+            raster::SYNC_OFFSET_HZ
+        }
+    }
+
     /// Parse `LOWER:UPPER` in hertz using the LTE raster endpoint constraints.
     ///
     /// # Errors
@@ -42,7 +54,11 @@ impl LteRange {
             .parse()
             .context("invalid LTE upper carrier in hertz")?;
         raster::validate_endpoints(lower_hz, upper_hz)?;
-        Ok(Self { lower_hz, upper_hz })
+        Ok(Self {
+            lower_hz,
+            upper_hz,
+            full_bandwidth: false,
+        })
     }
 }
 
@@ -62,14 +78,22 @@ pub(crate) struct SignalProfile {
     pub(crate) uat: bool,
     pub(crate) lora_profile: Vec<LoraProfile>,
     pub(crate) lora_packet_profile: Vec<PacketProfile>,
+    /// Optional minimum acquisition time for a complete LoRa payload.
+    pub(crate) lora_packet_dwell_ms: Option<u64>,
     /// Interpret retained LoRa packets according to their selected sync words.
     pub(crate) packet_interpretations: PacketInterpretations,
     pub(crate) lte_range_hz: Option<LteRange>,
     pub(crate) lte_pbch: bool,
+    pub(crate) lte_sib1: bool,
+    pub(crate) lte_paging: bool,
+    pub(crate) lte_system_information: bool,
     pub(crate) nr_profile: Vec<NrProfile>,
     pub(crate) nr_raster_hz: Option<NrBounds>,
     pub(crate) nr_scs_hz: Vec<u32>,
     pub(crate) nr_pbch: bool,
+    pub(crate) nr_sib1: bool,
+    pub(crate) nr_paging: bool,
+    pub(crate) nr_system_information: bool,
     pub(crate) ook_channel_hz: Option<u64>,
     /// Reserve time for repeated Govee H5054 frames in an OOK dwell.
     pub(crate) ook_govee_h5054: bool,
@@ -141,13 +165,22 @@ struct Document {
     lora_profile: Vec<String>,
     #[serde(default)]
     lora_packet_profile: Vec<String>,
+    lora_packet_dwell_ms: Option<u64>,
     #[serde(default)]
     lora_meshtastic: bool,
     #[serde(default)]
     lorawan_join: bool,
     lte_range_hz: Option<String>,
     #[serde(default)]
+    lte_full_bandwidth: bool,
+    #[serde(default)]
     lte_pbch: bool,
+    #[serde(default)]
+    lte_sib1: bool,
+    #[serde(default)]
+    lte_paging: bool,
+    #[serde(default)]
+    lte_system_information: bool,
     #[serde(default)]
     nr_profile: Vec<String>,
     nr_raster_hz: Option<String>,
@@ -155,6 +188,12 @@ struct Document {
     nr_scs_khz: Vec<u32>,
     #[serde(default)]
     nr_pbch: bool,
+    #[serde(default)]
+    nr_sib1: bool,
+    #[serde(default)]
+    nr_paging: bool,
+    #[serde(default)]
+    nr_system_information: bool,
     ook_channel_hz: Option<u64>,
     #[serde(default)]
     ook_govee_h5054: bool,
@@ -278,19 +317,53 @@ fn parse(bytes: &[u8]) -> Result<SignalProfile> {
         "lora_packet_profile",
         PacketProfile::parse,
     )?)?;
+    if let Some(ms) = document.lora_packet_dwell_ms {
+        ensure!(
+            !lora_packet_profile.is_empty() && (1..=10_000).contains(&ms),
+            "lora_packet_dwell_ms requires a packet profile and 1 through 10000 ms"
+        );
+    }
     let packet_interpretations = PacketInterpretations {
         meshtastic: document.lora_meshtastic,
         lorawan_join: document.lorawan_join,
     };
     packet_interpretations.validate_profiles(&lora_packet_profile)?;
-    let lte_range_hz = document
+    let mut lte_range_hz = document
         .lte_range_hz
         .as_deref()
         .map(LteRange::parse)
         .transpose()?;
+    if document.lte_full_bandwidth {
+        lte_range_hz
+            .as_mut()
+            .context("lte_full_bandwidth requires lte_range_hz")?
+            .full_bandwidth = true;
+    }
     ensure!(
         !document.lte_pbch || lte_range_hz.is_some(),
         "lte_pbch requires lte_range_hz"
+    );
+    ensure!(
+        !document.lte_sib1 || lte_range_hz.is_some(),
+        "lte_sib1 requires lte_range_hz"
+    );
+    ensure!(
+        !document.lte_paging || lte_range_hz.is_some(),
+        "lte_paging requires lte_range_hz"
+    );
+    ensure!(
+        !document.lte_system_information || lte_range_hz.is_some(),
+        "lte_system_information requires lte_range_hz"
+    );
+    ensure!(
+        !document.nr_paging || document.nr_raster_hz.is_some() || !document.nr_profile.is_empty(),
+        "nr_paging requires nr_profile or nr_raster_hz"
+    );
+    ensure!(
+        !document.nr_system_information
+            || document.nr_raster_hz.is_some()
+            || !document.nr_profile.is_empty(),
+        "nr_system_information requires nr_profile or nr_raster_hz"
     );
     ensure!(
         document.nr_profile.len() <= nr::MAX_PROFILE_COUNT,
@@ -314,6 +387,10 @@ fn parse(bytes: &[u8]) -> Result<SignalProfile> {
     ensure!(
         !document.nr_pbch || nr_raster_hz.is_some() || !nr_profile.is_empty(),
         "nr_pbch requires nr_profile or nr_raster_hz"
+    );
+    ensure!(
+        !document.nr_sib1 || nr_raster_hz.is_some() || !nr_profile.is_empty(),
+        "nr_sib1 requires nr_profile or nr_raster_hz"
     );
     let mut nr_scs_hz = document.nr_scs_khz;
     for spacing in &mut nr_scs_hz {
@@ -354,13 +431,20 @@ fn parse(bytes: &[u8]) -> Result<SignalProfile> {
         uat: document.uat,
         lora_profile,
         lora_packet_profile,
+        lora_packet_dwell_ms: document.lora_packet_dwell_ms,
         packet_interpretations,
         lte_range_hz,
         lte_pbch: document.lte_pbch,
+        lte_sib1: document.lte_sib1,
+        lte_paging: document.lte_paging,
+        lte_system_information: document.lte_system_information,
         nr_profile,
         nr_raster_hz,
         nr_scs_hz,
         nr_pbch: document.nr_pbch,
+        nr_sib1: document.nr_sib1,
+        nr_paging: document.nr_paging,
+        nr_system_information: document.nr_system_information,
         ook_channel_hz: document.ook_channel_hz,
         ook_govee_h5054: document.ook_govee_h5054,
         ook_oregon_scientific: document.ook_oregon_scientific,
@@ -408,9 +492,13 @@ mod tests {
             "lora_profile": ["906875000:250000:11"],
             "lte_range_hz": "744000000:758000000",
             "lte_pbch": true,
+            "lte_sib1": true,
+            "lte_system_information": true,
             "nr_raster_hz": "617000000:652000000",
             "nr_scs_khz": [30, 15, 30],
             "nr_pbch": true,
+            "nr_sib1": true,
+            "nr_system_information": true,
             "rds_channel_hz": [94500000, 93300000],
             "morse_profile": ["nfm:147555000:750:20"]
         }"#;
@@ -430,11 +518,15 @@ mod tests {
         let lte = profile.lte_range_hz.unwrap();
         assert_eq!((lte.lower_hz, lte.upper_hz), (744_000_000, 758_000_000));
         assert!(profile.lte_pbch);
+        assert!(profile.lte_sib1);
+        assert!(profile.lte_system_information);
         assert!(profile.nr_profile.is_empty());
         let nr = profile.nr_raster_hz.unwrap();
         assert_eq!((nr.lower_hz, nr.upper_hz), (617_000_000, 652_000_000));
         assert_eq!(profile.nr_scs_hz, [15_000, 30_000]);
         assert!(profile.nr_pbch);
+        assert!(profile.nr_sib1);
+        assert!(profile.nr_system_information);
         assert_eq!(profile.ook_channel_hz, None);
         assert!(!profile.ook_govee_h5054);
         assert!(!profile.ook_oregon_scientific);
@@ -537,7 +629,15 @@ mod tests {
                 r#"{"schema_version":1,"lte_pbch":true}"#,
                 "lte_pbch requires",
             ),
+            (
+                r#"{"schema_version":1,"lte_system_information":true}"#,
+                "lte_system_information requires",
+            ),
             (r#"{"schema_version":1,"nr_pbch":true}"#, "nr_pbch requires"),
+            (
+                r#"{"schema_version":1,"nr_system_information":true}"#,
+                "nr_system_information requires",
+            ),
             (
                 r#"{"schema_version":1,"nr_scs_khz":[15]}"#,
                 "nr_scs_khz requires",

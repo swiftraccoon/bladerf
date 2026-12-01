@@ -6,6 +6,9 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Bounded observations of OpenDroneID Basic ID broadcasts"
 
+[lints]
+workspace = true
+
 [dependencies]
 serde = "1"
 

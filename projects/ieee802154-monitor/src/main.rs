@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod archive;
 mod candidates;
 mod compare;
 mod hypotheses;

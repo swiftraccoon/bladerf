@@ -5,6 +5,7 @@
 //!
 //! [ITU-R M.1371-6]: https://www.itu.int/dms_pubrec/itu-r/rec/m/R-REC-M.1371-6-202602-I%21%21PDF-E.pdf
 
+use data_encoding::HEXLOWER;
 use serde::{Serialize, Serializer};
 
 use crate::dsp::hdlc::fcs;
@@ -17,6 +18,10 @@ pub(super) struct Frame {
     #[serde(serialize_with = "serialize_mmsi")]
     mmsi: u32,
     fcs: u16,
+    /// Complete message body, excluding HDLC flags and FCS.
+    payload_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    safety_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     class_b_unit: Option<ClassBUnit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,9 +90,29 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Frame> {
         repeat_indicator: header & 0x03,
         mmsi,
         fcs: expected_fcs,
+        payload_hex: HEXLOWER.encode(body),
+        safety_text: safety_text(body, message_type),
         class_b_unit,
         static_data,
     })
+}
+
+// M.1371 Annex 7 defines 40 header bits for a broadcast safety message and
+// 72 for an addressed one. A partial trailing sextet is octet-alignment padding.
+fn safety_text(body: &[u8], message_type: u8) -> Option<String> {
+    let start = match message_type {
+        12 => 72,
+        14 => 40,
+        _ => return None,
+    };
+    let characters = (body.len() * 8 - start) / 6;
+    let text = (0..characters)
+        .map(|index| {
+            let code = payload_bits(body, start + 6 * index, 6) as u8;
+            char::from(if code < 32 { code + 64 } else { code })
+        })
+        .collect::<String>();
+    Some(text.trim_end_matches('@').to_owned())
 }
 
 fn valid_length(message_type: u8, body: &[u8]) -> bool {
@@ -181,11 +206,28 @@ mod tests {
                 "repeat_indicator": 2,
                 "mmsi": "012345678",
                 "fcs": 0xd385,
+                "payload_hex": &BASE_STATION[..BASE_STATION.len()-4],
             })
         );
         let mut damaged = HEXLOWER.decode(BASE_STATION.as_bytes()).unwrap();
         damaged[10] ^= 0x01;
         assert!(decode(&damaged).is_none());
+    }
+
+    #[test]
+    fn retains_payload_and_reads_addressed_and_broadcast_safety_text() {
+        for (kind, prefix) in [(12, 9), (14, 5)] {
+            let mut body = vec![0; prefix];
+            body[0] = kind << 2;
+            body[4] = 4;
+            // Four six-bit codes carry the independent test text "AB 1".
+            body.extend([0x04, 0x28, 0x31]);
+            let payload = HEXLOWER.encode(&body);
+            body.extend(fcs(&body).to_le_bytes());
+            let frame = decode(&body).unwrap();
+            assert_eq!(frame.safety_text.as_deref(), Some("AB 1"));
+            assert_eq!(frame.payload_hex, payload);
+        }
     }
 
     #[test]

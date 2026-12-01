@@ -6,8 +6,12 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Bounded offline orchestration for multiple passive RF decoders"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
+bladerf-sweep = { path = "../../crates/bladerf-sweep" }
 clap = { features = ["derive"], version = "4.5" }
 ctrlc = { features = ["termination"], version = "3.4" }
 data-encoding = "2"

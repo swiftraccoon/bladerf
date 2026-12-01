@@ -32,13 +32,17 @@ pub(crate) struct Args {
     #[arg(long)]
     series: bool,
     /// Band to measure. Repeat for up to 32 bands, or use the bands recorded by the sweep.
-    #[arg(long = "band", conflicts_with = "frequency_map", value_name = "LOWER_HZ:UPPER_HZ", value_parser = Band::parse)]
+    #[arg(
+        long = "band",
+        conflicts_with = "frequency_map",
+        value_name = "LOWER_HZ:UPPER_HZ"
+    )]
     bands: Vec<Band>,
     /// Map listening time across the recorded contiguous sweep range.
     #[arg(long)]
     frequency_map: bool,
     /// Override the mapped range. Required for captures without a contiguous range.
-    #[arg(long, requires = "frequency_map", value_name = "LOWER_HZ:UPPER_HZ", value_parser = Band::parse)]
+    #[arg(long, requires = "frequency_map", value_name = "LOWER_HZ:UPPER_HZ")]
     range_hz: Option<Band>,
     /// Minimum saved duration of a qualifying dwell in milliseconds.
     #[arg(long = "min-dwell-ms", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=plan::MAX_DWELL_MS))]
@@ -109,6 +113,11 @@ struct HostReadGaps {
     #[serde(skip_serializing_if = "Option::is_none")]
     trailing_ns: Option<u64>,
     longest_ns: u64,
+    between_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    between_p50_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    between_p95_ns: Option<u64>,
 }
 
 #[derive(Default)]
@@ -116,6 +125,8 @@ struct ReadSelection {
     first_started_ns: Option<u64>,
     last_finished_ns: Option<u64>,
     longest_between_ns: Option<u64>,
+    // At most one gap per pair of consecutive visits in the admitted sweep or series.
+    between_ns: Vec<u64>,
 }
 
 impl ReadSelection {
@@ -123,29 +134,40 @@ impl ReadSelection {
         self.first_started_ns.get_or_insert(read.started_ns);
         if let Some(previous_end) = self.last_finished_ns.replace(read.finished_ns) {
             let gap = read.started_ns - previous_end;
+            self.between_ns.push(gap);
             self.longest_between_ns = Some(self.longest_between_ns.unwrap_or(0).max(gap));
         }
     }
 
-    fn gaps(&self, window: &HostReadWindow) -> HostReadGaps {
-        if let Some((first_start, last_end)) = self.first_started_ns.zip(self.last_finished_ns) {
-            let leading_ns = first_start - window.started_ns;
-            let trailing_ns = window.finished_ns - last_end;
-            HostReadGaps {
-                leading_ns: Some(leading_ns),
-                trailing_ns: Some(trailing_ns),
-                longest_ns: leading_ns
-                    .max(trailing_ns)
-                    .max(self.longest_between_ns.unwrap_or(0)),
-            }
-        } else {
-            HostReadGaps {
-                leading_ns: None,
-                trailing_ns: None,
-                longest_ns: window.finished_ns - window.started_ns,
-            }
+    fn gaps(mut self, window: &HostReadWindow) -> HostReadGaps {
+        let (leading_ns, trailing_ns, longest_ns) =
+            if let Some((first, last)) = self.first_started_ns.zip(self.last_finished_ns) {
+                let leading = first - window.started_ns;
+                let trailing = window.finished_ns - last;
+                (
+                    Some(leading),
+                    Some(trailing),
+                    leading
+                        .max(trailing)
+                        .max(self.longest_between_ns.unwrap_or(0)),
+                )
+            } else {
+                (None, None, window.finished_ns - window.started_ns)
+            };
+        HostReadGaps {
+            leading_ns,
+            trailing_ns,
+            longest_ns,
+            between_count: self.between_ns.len(),
+            between_p50_ns: nearest_rank(&mut self.between_ns, 50),
+            between_p95_ns: nearest_rank(&mut self.between_ns, 95),
         }
     }
+}
+
+fn nearest_rank(gaps_ns: &mut [u64], percentile: usize) -> Option<u64> {
+    let index = (gaps_ns.len() * percentile).div_ceil(100).checked_sub(1)?;
+    Some(*gaps_ns.select_nth_unstable(index).1)
 }
 
 #[derive(Serialize)]
@@ -342,4 +364,35 @@ pub(crate) fn run(root: &Path, mut args: Args, stop: &AtomicBool) -> Result<()> 
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_rank_uses_actual_between_read_gaps_and_excludes_window_edges() {
+        let mut reads = ReadSelection::default();
+        let mut start = 100;
+        // Twenty interior gaps in descending order, including two touching reads.
+        reads.include(&HostRead {
+            started_ns: start,
+            finished_ns: start + 1,
+        });
+        for gap in (0..20).rev() {
+            start += 1 + gap;
+            reads.include(&HostRead {
+                started_ns: start,
+                finished_ns: start + 1,
+            });
+        }
+        let gaps = reads.gaps(&HostReadWindow {
+            started_ns: 0,
+            finished_ns: start + 201,
+        });
+        assert_eq!(gaps.between_count, 20);
+        assert_eq!(gaps.between_p50_ns, Some(9));
+        assert_eq!(gaps.between_p95_ns, Some(18));
+        assert_eq!(gaps.longest_ns, 200);
+    }
 }

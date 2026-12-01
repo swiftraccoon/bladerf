@@ -17,19 +17,34 @@ use crate::watch::storage::{remove_quarantined_tree, tree_bytes};
 
 use super::burst::BurstCounts;
 use super::cadence;
-use super::detection::WifiActivityWindows;
+use super::detection::{SurveyCandidates, WifiActivityWindows};
 use super::wifi_ht::WifiHtModes;
 use super::{Record, SegmentReport};
 
 const CHECKPOINT_NAME: &str = "retired.json";
 const CHECKPOINT_MAX_BYTES: u64 = 4096;
 
+/// The consumer creates this empty file only after committing a released
+/// segment to its archive. Retirement owns and removes the marker with its tree.
+pub(super) fn archive_acknowledged(reports: &Path, index: usize) -> Result<bool> {
+    let ordinal = index.checked_add(1).context("archive ordinal overflow")?;
+    let path = reports.join(format!("{ordinal:06}/archive.ack"));
+    super::empty_marker_exists(&path)
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct RetiredPrefix {
     pub(super) retired_segments: usize,
     pub(super) end_sample_exclusive_ns: Option<i64>,
     pub(super) segment_report_chain_sha256: Option<String>,
+    pub(super) survey_candidates: SurveyCandidates,
+    pub(super) expired_event_clips: usize,
+    pub(super) expired_event_clip_bytes: u64,
+    pub(super) expired_component_clips: usize,
+    pub(super) expired_narrow_candidate_clips: usize,
     pub(super) direct_decoded_segments: usize,
+    wifi_decoded_segments: usize,
+    bluetooth_decoded_segments: usize,
     pub(super) ieee_nominal_decoded_segments: usize,
     validated_wifi_packets: usize,
     validated_bluetooth_packets: usize,
@@ -67,7 +82,7 @@ struct Checkpoint<'a> {
 impl RetiredPrefix {
     fn checkpoint(&self) -> Checkpoint<'_> {
         Checkpoint {
-            schema_version: 1,
+            schema_version: 2,
             operation: "rolling_rx1_retired_prefix",
             prefix: self,
         }
@@ -129,7 +144,8 @@ impl RetiredPrefix {
         let (wifi, bluetooth) = record
             .direct_decode
             .as_ref()
-            .map_or((0, 0), |direct| direct.validated_packets());
+            .map(|direct| direct.validated_packets())
+            .unwrap_or_default();
         let ieee802154 = record
             .ieee_nominal
             .as_ref()
@@ -143,21 +159,49 @@ impl RetiredPrefix {
             ),
             None => self.wifi_gain_clipped_components,
         };
+        let mut survey_candidates = self.survey_candidates;
+        survey_candidates.include(
+            record
+                .detection
+                .as_ref()
+                .context("retired segment has no survey")?,
+        )?;
+        let clips = record.event_clips.as_ref();
         let next = Self {
             retired_segments,
             end_sample_exclusive_ns: Some(receipt.end_sample_exclusive_ns),
             segment_report_chain_sha256: Some(HEXLOWER.encode(chain.finish().as_ref())),
+            survey_candidates,
+            expired_event_clips: self
+                .expired_event_clips
+                .checked_add(clips.map_or(0, |c| c.count()))
+                .context("expired event clip count overflow")?,
+            expired_event_clip_bytes: self
+                .expired_event_clip_bytes
+                .checked_add(clips.map_or(0, |c| c.bytes()))
+                .context("expired event clip bytes overflow")?,
+            expired_component_clips: self
+                .expired_component_clips
+                .checked_add(clips.map_or(0, |c| c.component_clips))
+                .context("expired component clip count overflow")?,
+            expired_narrow_candidate_clips: self
+                .expired_narrow_candidate_clips
+                .checked_add(clips.map_or(0, |c| c.narrow_candidate_clips))
+                .context("expired narrow clip count overflow")?,
             direct_decoded_segments: self.direct_decoded_segments
                 + usize::from(record.direct_decode.is_some()),
+            wifi_decoded_segments: self.wifi_decoded_segments + usize::from(wifi.is_some()),
+            bluetooth_decoded_segments: self.bluetooth_decoded_segments
+                + usize::from(bluetooth.is_some()),
             ieee_nominal_decoded_segments: self.ieee_nominal_decoded_segments
                 + usize::from(record.ieee_nominal.is_some()),
             validated_wifi_packets: self
                 .validated_wifi_packets
-                .checked_add(wifi)
+                .checked_add(wifi.unwrap_or_default())
                 .context("retired Wi-Fi packet count overflow")?,
             validated_bluetooth_packets: self
                 .validated_bluetooth_packets
-                .checked_add(bluetooth)
+                .checked_add(bluetooth.unwrap_or_default())
                 .context("retired Bluetooth packet count overflow")?,
             validated_ieee802154_frames: self
                 .validated_ieee802154_frames
@@ -363,6 +407,27 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn an_archive_acknowledgement_is_scoped_to_one_complete_consumer_commit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = root.path().join("000001");
+        fs::create_dir(&first)?;
+        let ack = first.join("archive.ack");
+        assert!(!archive_acknowledged(root.path(), 0)?);
+        fs::write(&ack, b"pending")?;
+        assert!(archive_acknowledged(root.path(), 0).is_err());
+        fs::remove_file(&ack)?;
+        let unrelated = root.path().join("elsewhere");
+        File::create_new(&unrelated)?;
+        symlink(&unrelated, &ack)?;
+        assert!(archive_acknowledged(root.path(), 0).is_err());
+        fs::remove_file(&ack)?;
+        File::create_new(&ack)?;
+        assert!(archive_acknowledged(root.path(), 0)?);
+        assert!(!archive_acknowledged(root.path(), 1)?);
+        Ok(())
+    }
 
     #[test]
     fn checkpoint_replacement_requires_the_previous_summary() -> Result<()> {

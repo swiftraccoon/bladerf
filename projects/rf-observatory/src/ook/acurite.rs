@@ -8,6 +8,8 @@
 //! [VN1TXC control]: https://github.com/merbanan/rtl_433_tests/tree/1bd5af52f389f0150bda566437e7d5e17e11fc7f/tests/acurite/Acurite_5-n-1
 
 mod atlas;
+mod weather;
+pub(super) use weather::{Lightning, Weather};
 mod tower;
 
 use std::ops::{Range, RangeInclusive};
@@ -124,16 +126,22 @@ fn decode_iris(bytes: &[u8; 8], channel: u8) -> Option<Reading> {
     if !matches!(message_type, 0x31 | 0x38) {
         return None;
     }
-    if message_type == 0x38 {
-        let temperature = (u16::from(bytes[4] & 0x0f) << 7) | u16::from(bytes[5] & 0x7f);
-        if temperature > 1980 || bytes[6] & 0x7f > 100 {
-            return None;
-        }
-    }
+    let reading = match message_type {
+        0x38 => Weather::temperature(bytes[4], bytes[5], bytes[6])?,
+        // Iris encodes a four-bit compass index. The absolute-direction
+        // mapping varies between receiver models, so retain its wire value.
+        _ => Weather::Rain {
+            direction_code: bytes[4] & 0x0f,
+            rain_hundredths_inch: (u16::from(bytes[5] & 0x7f) << 7) | u16::from(bytes[6] & 0x7f),
+        },
+    };
     Some(Reading::Acurite {
         id: u16::from_be_bytes([bytes[0] & 0x0f, bytes[1]]),
         channel,
         message_type,
+        reading,
+        battery_ok: bytes[2] & 0x40 != 0,
+        wind_rotations_per_four_seconds: ((bytes[3] & 0x1f) << 3) | ((bytes[4] >> 4) & 7),
         sequence: (bytes[0] >> 4) & 0x03,
     })
 }
@@ -188,6 +196,11 @@ mod tests {
                     channel: 0,
                     message_type: 0x38,
                     sequence: 1,
+                    reading: Weather::Temperature {
+                        temperature_deci_f: 720,
+                        humidity_percent: 45
+                    },
+                    ..
                 }
             ));
             spans.push(span);

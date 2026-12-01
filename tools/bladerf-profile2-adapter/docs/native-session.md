@@ -5,7 +5,7 @@ These child contracts use the [loader-neutral libbladeRF build](native-library.m
 ## Hidden native complete-session child
 
 RF-observatory's
-[guarded capture procedure](../../../projects/rf-observatory/docs/guide.md#guarded-profile-2-ram-capture)
+[guarded capture procedure](../../../projects/rf-observatory/docs/fpga-capture.md#guarded-profile-2-ram-capture)
 launches `session-native-primary` as its role-fixed native child. Processing a
 valid native-mode Hello includes opening the selected USB device. Later
 requests can RAM-load the custom and stock FPGA images, configure the selected

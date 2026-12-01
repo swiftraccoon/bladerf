@@ -1,0 +1,17 @@
+<form class="type-filters" id="type-filters" method="post" action="/filters?signal={{ filter_field }}&amp;pause={{ paused }}" aria-labelledby="type-filter-title">
+  <h3 id="type-filter-title">Hide transmission types</h3>
+  <p>Check the types to hide in this browser. RX1 keeps capturing and saving decoded records.</p>
+  {% if !form.recent.is_empty() %}
+  <fieldset><legend>Recent or already hidden</legend><div class="type-choices">
+    {% for choice in form.recent %}{% include "type-checkbox.html" %}{% endfor %}
+  </div></fieldset>{% endif %}
+  {% for (protocol, choices) in form.other %}
+  <details><summary>{{ protocol }} types</summary><div class="type-choices">
+    {% for choice in choices %}{% include "type-checkbox.html" %}{% endfor %}
+  </div></details>{% endfor %}
+  <div class="filter-actions">
+    <button type="submit" class="action start">Apply filters</button>
+    {% if hidden_types > 0 %}<button type="submit" class="action stop" name="action" value="clear">Show all types</button>{% endif %}
+    <a href="/?signal={{ filter_field }}&amp;page={{ current }}&amp;pause={{ paused }}#packets">Cancel</a>
+  </div>
+</form>

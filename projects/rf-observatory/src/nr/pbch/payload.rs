@@ -38,10 +38,50 @@ pub(super) struct Mib {
     ssb_index: u8,
     common_subcarrier_spacing_hz: u32,
     k_ssb: u8,
+    sib1_associated: bool,
     dmrs_type_a_position: u8,
     pdcch_config_sib1: PdcchConfigSib1,
     cell_barred: bool,
     intra_freq_reselection_allowed: bool,
+}
+
+impl Mib {
+    /// Candidate SSB index associated with this broadcast block.
+    pub(super) fn ssb_index(&self) -> u8 {
+        self.ssb_index
+    }
+
+    pub(super) fn common_subcarrier_spacing_hz(&self) -> u32 {
+        self.common_subcarrier_spacing_hz
+    }
+
+    pub(super) fn k_ssb(&self) -> u8 {
+        self.k_ssb
+    }
+
+    pub(super) fn sib1_associated(&self) -> bool {
+        self.sib1_associated
+    }
+
+    pub(super) fn control_resource_set_zero(&self) -> u8 {
+        self.pdcch_config_sib1.control_resource_set_zero
+    }
+
+    pub(super) fn search_space_zero(&self) -> u8 {
+        self.pdcch_config_sib1.search_space_zero
+    }
+
+    pub(super) fn system_frame_number(&self) -> u16 {
+        self.system_frame_number
+    }
+
+    pub(super) fn half_frame(&self) -> bool {
+        self.half_frame != 0
+    }
+
+    pub(super) fn dmrs_type_a_position(&self) -> u8 {
+        self.dmrs_type_a_position
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -88,6 +128,9 @@ pub(super) fn decode(mut bits: [u8; 32], pci: u16, l_max: u8, dmrs_index: u8) ->
         ssb_index: dmrs_index % l_max,
         common_subcarrier_spacing_hz: 15_000 * (1 + u32::from(payload[7])),
         k_ssb,
+        // In FR1, TS 38.213 §4.1 reserves k_SSB values above 23 for blocks
+        // without an associated CORESET#0/Type0 SIB1 search space.
+        sib1_associated: k_ssb <= 23,
         dmrs_type_a_position: 2 + payload[12],
         pdcch_config_sib1: PdcchConfigSib1 {
             control_resource_set_zero: read_bits(&payload[13..17]),
@@ -122,6 +165,7 @@ mod tests {
                 ssb_index: 3,
                 common_subcarrier_spacing_hz: 30_000,
                 k_ssb: 11,
+                sib1_associated: true,
                 dmrs_type_a_position: 2,
                 pdcch_config_sib1: PdcchConfigSib1 {
                     control_resource_set_zero: 5,
@@ -144,6 +188,7 @@ mod tests {
                 ssb_index: 6,
                 common_subcarrier_spacing_hz: 30_000,
                 k_ssb: 29,
+                sib1_associated: false,
                 dmrs_type_a_position: 3,
                 pdcch_config_sib1: PdcchConfigSib1 {
                     control_resource_set_zero: 6,

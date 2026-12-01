@@ -7,9 +7,12 @@ members = [
     "crates/bladerf-profile2-recovery-ipc",
     "crates/bladerf-profile2-session-ipc",
     "crates/bladerf-remote-id",
+    "crates/bladerf-sweep",
+    "crates/bladerf-worker-process",
     "projects/bluetooth-monitor",
     "projects/digital-monitor",
     "projects/ieee802154-monitor",
+    "projects/rf-dashboard",
     "projects/rf-observatory",
     "projects/wifi-monitor",
     "tools/bladerf-docs",
@@ -25,6 +28,26 @@ soapysdr = { path = "vendor/soapysdr-0.5.1" }
 edition = "2024"
 publish = false
 rust-version = "1.99.1"
+
+[workspace.dependencies]
+time = { features = ["formatting", "macros"], version = "0.3.55" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "deny"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+missing_panics_doc = "deny"
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
 
 [profile.dev]
 debug = 1

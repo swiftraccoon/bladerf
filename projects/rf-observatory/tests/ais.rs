@@ -1,5 +1,8 @@
 //! Exercise simultaneous AIS channels through the saved-IQ and profile CLI.
 
+#[path = "ais/scorecard.rs"]
+mod scorecard;
+
 use std::f64::consts::TAU;
 use std::fs;
 use std::io::Write;
@@ -189,7 +192,9 @@ fn simultaneous_ais_channels_share_a_bound_wideband_dwell() {
     let dedicated = report(
         root,
         &[
-            "identify-ais-sweep",
+            "identify",
+            "sweep",
+            "ais",
             ".",
             "--channel-hz",
             &one,
@@ -211,7 +216,9 @@ fn simultaneous_ais_channels_share_a_bound_wideband_dwell() {
         let scalar = report(
             root,
             &[
-                "identify-ais",
+                "identify",
+                "iq",
+                "ais",
                 IQ_FILE,
                 "--center-hz",
                 &CENTER_HZ.to_string(),
@@ -220,6 +227,25 @@ fn simultaneous_ais_channels_share_a_bound_wideband_dwell() {
             ],
             &format!("scalar-{hz}.json"),
         );
+        let api_output = format!("native-{hz}.json");
+        rf_observatory::identify::Request::channel(
+            rf_observatory::identify::Recording {
+                input: IQ_FILE.into(),
+                center_hz: CENTER_HZ,
+                sample_rate_hz: 20_000_000,
+            },
+            rf_observatory::identify::ChannelProtocol::Ais,
+            CHANNELS_HZ[index],
+            &api_output,
+        )
+        .unwrap()
+        .run(root, &std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join(api_output)).unwrap(),
+            fs::read(root.join(format!("scalar-{hz}.json"))).unwrap()
+        );
+
         assert_eq!(
             dedicated["channels"][index]["attempts"][0]["replay"],
             scalar
@@ -237,7 +263,9 @@ fn simultaneous_ais_channels_share_a_bound_wideband_dwell() {
     );
 
     let replay = [
-        "replay-sweep",
+        "identify",
+        "sweep",
+        "combined",
         ".",
         "--signal-profile",
         PROFILE,
@@ -273,4 +301,41 @@ fn simultaneous_ais_channels_share_a_bound_wideband_dwell() {
         "{error}"
     );
     assert!(refusal.stdout.is_empty());
+}
+
+#[test]
+fn typed_and_cli_replay_accept_measured_centers_at_the_tuning_limit() {
+    use rf_observatory::identify::{ChannelProtocol, Recording, Request};
+    use std::sync::atomic::AtomicBool;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    fs::write(root.join("input.sc16q11"), [0; 4]).unwrap();
+    let recording = Recording {
+        input: "input.sc16q11".into(),
+        center_hz: 69_999_998,
+        sample_rate_hz: 20_000_000,
+    };
+    Request::channel(recording, ChannelProtocol::Ais, 71_000_000, "native.json")
+        .unwrap()
+        .run(root, &AtomicBool::new(false))
+        .unwrap();
+    report(
+        root,
+        &[
+            "identify",
+            "iq",
+            "ais",
+            "input.sc16q11",
+            "--center-hz",
+            "69999998",
+            "--channel-hz",
+            "71000000",
+        ],
+        "cli.json",
+    );
+    assert_eq!(
+        fs::read(root.join("native.json")).unwrap(),
+        fs::read(root.join("cli.json")).unwrap()
+    );
 }

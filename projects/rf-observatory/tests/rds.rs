@@ -72,7 +72,9 @@ fn replay(
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-rds",
+            "identify",
+            "iq",
+            "rds",
             input,
             "--center-hz",
             &center_hz.to_string(),
@@ -200,10 +202,11 @@ fn archive_sweep(root: &Path, observed_hz: u64, iq: &[u8]) -> (String, String) {
     (sweep, sidecar)
 }
 
-fn sweep_command(root: &Path, action: &str, output: &str, options: &[&str]) -> Output {
+fn sweep_command(root: &Path, action: &[&str], output: &str, options: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
-        .args([action, ".", "--output", output])
+        .args(action)
+        .args([".", "--output", output])
         .args(options)
         .output()
         .unwrap()
@@ -271,7 +274,7 @@ fn sweep_replays_station_bank_once_with_exact_scalar_evidence() {
     let flags = station_options("--channel-hz");
     let charged = tuned.len() * prefix;
     let output = "sweep-rds.json";
-    let result = sweep_command(root, "identify-rds-sweep", output, &flags);
+    let result = sweep_command(root, &["identify", "sweep", "rds"], output, &flags);
     let report = read_report(root, output, result);
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["operation"], "identify_rds_in_saved_sweeps");
@@ -366,7 +369,12 @@ fn sweep_replays_station_bank_once_with_exact_scalar_evidence() {
     assert_eq!(evidence[4]["text"][0]["text"], "Lab");
 
     let combined_flags = station_options("--rds-channel-hz");
-    let result = sweep_command(root, "replay-sweep", "combined.json", &combined_flags);
+    let result = sweep_command(
+        root,
+        &["identify", "sweep", "combined"],
+        "combined.json",
+        &combined_flags,
+    );
     let combined = read_report(root, "combined.json", result);
     assert_eq!(combined["operation"], "replay_saved_sweep");
     assert_eq!(combined["rds"], report);
@@ -377,7 +385,7 @@ fn sweep_replays_station_bank_once_with_exact_scalar_evidence() {
     let raster_output = "raster-rds.json";
     let result = sweep_command(
         root,
-        "identify-rds-sweep",
+        &["identify", "sweep", "rds"],
         raster_output,
         &[
             "--raster-hz",
@@ -407,7 +415,7 @@ fn sweep_replays_station_bank_once_with_exact_scalar_evidence() {
         "--max-samples-per-dwell",
         &short_arg,
     ];
-    let collision = sweep_command(root, "identify-rds-sweep", output, &short_flags);
+    let collision = sweep_command(root, &["identify", "sweep", "rds"], output, &short_flags);
     let stderr = String::from_utf8_lossy(&collision.stderr);
     assert!(!collision.status.success());
     assert!(stderr.contains("without replacing output"), "{stderr}");
@@ -423,14 +431,24 @@ fn sweep_replays_station_bank_once_with_exact_scalar_evidence() {
     let budget_arg = (charged - 1).to_string();
     let mut options = flags;
     options.extend(["--max-total-station-samples", &budget_arg]);
-    let refused = sweep_command(root, "identify-rds-sweep", "over-budget.json", &options);
+    let refused = sweep_command(
+        root,
+        &["identify", "sweep", "rds"],
+        "over-budget.json",
+        &options,
+    );
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success());
     assert!(stderr.contains("--max-total-station-samples"), "{stderr}");
     assert!(stderr.contains(&charged.to_string()), "{stderr}");
     assert!(!root.join("over-budget.json").exists());
 
-    let result = sweep_command(root, "identify-rds-sweep", "short.json", &short_flags);
+    let result = sweep_command(
+        root,
+        &["identify", "sweep", "rds"],
+        "short.json",
+        &short_flags,
+    );
     let short = read_report(root, "short.json", result);
     assert_eq!(short["covered_dwells"], 1);
     assert_eq!(short["short_dwells"], 1);
@@ -445,7 +463,7 @@ fn sweep_replays_station_bank_once_with_exact_scalar_evidence() {
     let minimum = MINIMUM_GROUP_SAMPLES.to_string();
     let invalid = sweep_command(
         root,
-        "identify-rds-sweep",
+        &["identify", "sweep", "rds"],
         "invalid.json",
         &[
             "--channel-hz",
@@ -475,7 +493,9 @@ fn verify_raster_preview_and_limits(root: &Path, prefix: usize) {
         let result = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
             .current_dir(root)
             .args([
-                "replay-sweep",
+                "identify",
+                "sweep",
+                "combined",
                 ".",
                 "--plan-only",
                 "--max-samples-per-dwell",
@@ -511,7 +531,7 @@ fn verify_raster_preview_and_limits(root: &Path, prefix: usize) {
 
     let refused = sweep_command(
         root,
-        "replay-sweep",
+        &["identify", "sweep", "combined"],
         "raster-over-budget.json",
         &[
             "--rds-raster-hz",
@@ -529,8 +549,16 @@ fn verify_raster_preview_and_limits(root: &Path, prefix: usize) {
     assert!(!root.join("raster-over-budget.json").exists());
 
     for (action, raster, channel) in [
-        ("identify-rds-sweep", "--raster-hz", "--channel-hz"),
-        ("replay-sweep", "--rds-raster-hz", "--rds-channel-hz"),
+        (
+            &["identify", "sweep", "rds"][..],
+            "--raster-hz",
+            "--channel-hz",
+        ),
+        (
+            &["identify", "sweep", "combined"][..],
+            "--rds-raster-hz",
+            "--rds-channel-hz",
+        ),
     ] {
         let bad_output = "conflicting-rds.json";
         let failed = sweep_command(

@@ -1,4 +1,4 @@
-//! Demodulate the four normal-prefix LTE PBCH symbols on the 1.92 MSps grid.
+//! Demodulate the four LTE PBCH symbols on normal/extended-prefix 1.92 MSps grids.
 //!
 //! [ETSI TS 136 211 V18.0.1] clauses 6.3.4, 6.6, 6.10.1 and 6.12 define
 //! transmit diversity, the broadcast resource map, CRS and symbol timing.
@@ -16,6 +16,7 @@ use crate::lte::pss::SYMBOL_SAMPLES;
 
 const SHORT_PREFIX: usize = 9;
 const LONG_PREFIX: usize = 10;
+const EXTENDED_PREFIX: usize = 32;
 const SUBCARRIER_SPACING_HZ: f32 = 15_000.0;
 const WINDOW_ADVANCE: usize = 3;
 const SUBCARRIERS: usize = 72;
@@ -25,7 +26,9 @@ const REFERENCE_COUNT: usize = SUBCARRIERS / REFERENCE_STRIDE;
 const MAX_RESOURCE_BLOCKS: usize = 110;
 const PBCH_SYMBOLS: usize = 4;
 const DATA_TONES: usize = 240;
+const EXTENDED_DATA_TONES: usize = 216;
 const CODED_BITS: usize = DATA_TONES * 2;
+const EXTENDED_CODED_BITS: usize = EXTENDED_DATA_TONES * 2;
 
 type Tones = [Complex32; SUBCARRIERS];
 type References = [Complex32; REFERENCE_COUNT];
@@ -34,7 +37,9 @@ type References = [Complex32; REFERENCE_COUNT];
 pub(super) struct Block {
     /// One metric per transmitted bit, before physical-layer descrambling.
     /// The rows correspond to one, two and four transmit antenna ports.
+    /// Extended-CP blocks use only the first `frame_bits` entries.
     pub(super) llrs: [[f32; CODED_BITS]; 3],
+    pub(super) frame_bits: usize,
     /// Carrier offset inferred from the cyclic prefixes in hertz.
     pub(super) cfo_hz: f32,
 }
@@ -63,25 +68,43 @@ impl Demodulator {
         iq: &[Complex32],
         pss_start: usize,
         pci: u16,
+        extended_cp: bool,
     ) -> Option<Block> {
         if pci > 503 {
             return None;
         }
-        // PSS is the last symbol of slot 0. Slot 1 starts with the long CP.
-        let first = pss_start.checked_add(SYMBOL_SAMPLES + LONG_PREFIX)?;
-        let last = first.checked_add(PBCH_SYMBOLS * (SYMBOL_SAMPLES + SHORT_PREFIX))?;
-        let starts = std::array::from_fn::<_, PBCH_SYMBOLS, _>(|symbol| {
-            first + symbol * (SYMBOL_SAMPLES + SHORT_PREFIX)
-        });
+        // PSS is the last symbol of slot 0. Slot 1 starts with its CP.
+        let (next_prefix, stride, frame_bits) = if extended_cp {
+            (
+                EXTENDED_PREFIX,
+                SYMBOL_SAMPLES + EXTENDED_PREFIX,
+                EXTENDED_CODED_BITS,
+            )
+        } else {
+            (LONG_PREFIX, SYMBOL_SAMPLES + SHORT_PREFIX, CODED_BITS)
+        };
+        let first = pss_start.checked_add(SYMBOL_SAMPLES + next_prefix)?;
+        let last = first.checked_add(PBCH_SYMBOLS * stride)?;
+        let starts = std::array::from_fn::<_, PBCH_SYMBOLS, _>(|symbol| first + symbol * stride);
         let cfo_hz = estimate_carrier_offset(iq, &starts)?;
         let mut grid = [[Complex32::default(); SUBCARRIERS]; PBCH_SYMBOLS];
         for (row, start) in grid.iter_mut().zip(starts) {
             *row = self.transform(iq, start, first, cfo_hz)?;
         }
-        let last_row = self.transform(iq, last, first, cfo_hz);
-        let channels = slot_channels(&grid, last_row.as_ref(), pci);
+        let channels = if extended_cp {
+            extended_slot_channels(&grid, pci)
+        } else {
+            let last_row = self.transform(iq, last, first, cfo_hz);
+            slot_channels(&grid, last_row.as_ref(), pci)
+        };
         Some(Block {
-            llrs: equalize(&grid, &channels, usize::from(pci) % REFERENCE_STRIDE),
+            llrs: equalize(
+                &grid,
+                &channels,
+                usize::from(pci) % REFERENCE_STRIDE,
+                extended_cp,
+            ),
+            frame_bits,
             cfo_hz,
         })
     }
@@ -141,10 +164,16 @@ const fn fft_bin(index: usize) -> usize {
 }
 
 fn references(pci: u16, symbol: u32) -> References {
-    // Slot n_s=1, N_CP=1. For the central six PRBs, the first m' is
-    // N_RB^max - 6 regardless of the bandwidth advertised by this cell.
+    references_with_cp(pci, symbol, false)
+}
+
+fn references_with_cp(pci: u16, symbol: u32, extended_cp: bool) -> References {
+    // Slot n_s=1. N_CP is 1 for normal CP and 0 for extended CP. For the
+    // central six PRBs, the first m' is N_RB^max - 6 regardless of the
+    // bandwidth advertised by this cell.
     let pci = u32::from(pci);
-    let seed = (1 << 10) * (14 + symbol + 1) * (2 * pci + 1) + 2 * pci + 1;
+    let n_cp = u32::from(!extended_cp);
+    let seed = (1 << 10) * (14 + symbol + 1) * (2 * pci + 1) + 2 * pci + n_cp;
     let mut sequence = gold(seed).skip(2 * (MAX_RESOURCE_BLOCKS - 6));
     std::array::from_fn(|_| {
         // The initialized Gold generator returns an infinite bit stream.
@@ -209,6 +238,33 @@ fn slot_channels(
     })
 }
 
+fn extended_slot_channels(grid: &[Tones; PBCH_SYMBOLS], pci: u16) -> [[Tones; 4]; PBCH_SYMBOLS] {
+    let shift = usize::from(pci) % REFERENCE_STRIDE;
+    let opposite_shift = (shift + 3) % REFERENCE_STRIDE;
+    let first_refs = references_with_cp(pci, 0, true);
+    let middle_refs = references_with_cp(pci, 1, true);
+    let third_refs = references_with_cp(pci, 3, true);
+    let port_zero_first = reference_channel(&grid[0], &first_refs, shift);
+    let port_one_first = reference_channel(&grid[0], &first_refs, opposite_shift);
+    let port_two = reference_channel(&grid[1], &middle_refs, opposite_shift);
+    let port_three = reference_channel(&grid[1], &middle_refs, shift);
+    let port_zero_third = reference_channel(&grid[3], &third_refs, opposite_shift);
+    let port_one_third = reference_channel(&grid[3], &third_refs, shift);
+    std::array::from_fn(|symbol| {
+        let weight = symbol as f32 / (PBCH_SYMBOLS - 1) as f32;
+        [
+            std::array::from_fn(|bin| {
+                port_zero_first[bin] * (1.0 - weight) + port_zero_third[bin] * weight
+            }),
+            std::array::from_fn(|bin| {
+                port_one_first[bin] * (1.0 - weight) + port_one_third[bin] * weight
+            }),
+            port_two,
+            port_three,
+        ]
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 struct Resource {
     received: Complex32,
@@ -244,24 +300,34 @@ fn equalize(
     grid: &[Tones; PBCH_SYMBOLS],
     channels: &[[Tones; 4]; PBCH_SYMBOLS],
     shift: usize,
+    extended_cp: bool,
 ) -> [[f32; CODED_BITS]; 3] {
-    let mut resources = [Resource::default(); DATA_TONES];
-    let mut output = resources.iter_mut();
+    let expected_tones = if extended_cp {
+        EXTENDED_DATA_TONES
+    } else {
+        DATA_TONES
+    };
+    let mut resources = Vec::with_capacity(expected_tones);
     for (symbol, row) in grid.iter().enumerate() {
         for (index, &received) in row.iter().enumerate() {
-            // The first two symbols reserve the CRS positions for all four
-            // ports even when a cell transmits on fewer ports.
-            if symbol < 2 && index % 3 == shift % 3 {
+            // CRS positions for all four ports are reserved even when a cell
+            // transmits on fewer ports. Extended CP also reserves symbol 3.
+            let reserved = if extended_cp {
+                symbol != 2 && index % 3 == shift % 3
+            } else {
+                symbol < 2 && index % 3 == shift % 3
+            };
+            if reserved {
                 continue;
             }
-            // Four rows have 48, 48, 72 and 72 data tones, respectively.
-            *output.next().unwrap() = Resource {
+            resources.push(Resource {
                 received,
                 channel: std::array::from_fn(|port| channels[symbol][port][index]),
-            };
+            });
         }
     }
-    debug_assert!(output.next().is_none());
+    debug_assert_eq!(resources.len(), expected_tones);
+    resources.resize(DATA_TONES, Resource::default());
     let mut llrs = [[0.0; CODED_BITS]; 3];
     for (index, &[first, second, third, fourth]) in resources.as_chunks::<4>().0.iter().enumerate()
     {
@@ -296,10 +362,10 @@ pub(super) mod tests {
         std::array::from_fn(|index| (REFERENCE[quarter * 60 + index / 8] >> (7 - index % 8)) & 1)
     }
 
-    fn pilot_chips(symbol: usize) -> [Complex32; 12] {
+    fn pilot_chips(symbol: usize, extended_cp: bool) -> [Complex32; 12] {
         let mut x1 = [0_u8; 1863];
         let mut x2 = x1;
-        let seed = 1024 * (15 + symbol) * 471 + 471;
+        let seed = 1024 * (15 + symbol) * 471 + if extended_cp { 470 } else { 471 };
         x1[0] = 1;
         for (index, bit) in x2[..31].iter_mut().enumerate() {
             *bit = ((seed >> index) & 1) as u8;
@@ -332,18 +398,52 @@ pub(super) mod tests {
         carrier_hz: f32,
         quarter: usize,
     ) -> Vec<Complex32> {
-        let bits = encoded_bits(quarter);
-        let qpsk: [Complex32; 240] = std::array::from_fn(|index| {
-            Complex32::new(
-                0.5 - f32::from(bits[2 * index]),
-                0.5 - f32::from(bits[2 * index + 1]),
-            ) * 2.0_f32.sqrt()
-        });
+        fixture_with_cp(ports, carrier_hz, quarter, false)
+    }
+
+    pub(in crate::lte::pbch) fn fixture_extended(
+        ports: usize,
+        carrier_hz: f32,
+        quarter: usize,
+    ) -> Vec<Complex32> {
+        fixture_with_cp(ports, carrier_hz, quarter, true)
+    }
+
+    fn fixture_with_cp(
+        ports: usize,
+        carrier_hz: f32,
+        quarter: usize,
+        extended_cp: bool,
+    ) -> Vec<Complex32> {
+        let frame_bits = if extended_cp {
+            EXTENDED_CODED_BITS
+        } else {
+            CODED_BITS
+        };
+        let bits: Vec<u8> = (0..frame_bits)
+            .map(|index| {
+                let global = quarter * frame_bits + index;
+                (REFERENCE[global / 8] >> (7 - global % 8)) & 1
+            })
+            .collect();
+        let qpsk: Vec<Complex32> = (0..frame_bits / 2)
+            .map(|index| {
+                Complex32::new(
+                    0.5 - f32::from(bits[2 * index]),
+                    0.5 - f32::from(bits[2 * index + 1]),
+                ) * 2.0_f32.sqrt()
+            })
+            .collect();
         // PCI 235 gives pilot offsets of 1 and 4 across the center six RBs.
         let mut resources = Vec::new();
         for symbol in 0..4 {
             for tone in 0..72 {
-                if symbol >= 2 || !matches!(tone % 6, 1 | 4) {
+                let reserved = if extended_cp {
+                    symbol != 2 && matches!(tone % 6, 1 | 4)
+                } else {
+                    symbol < 2 && matches!(tone % 6, 1 | 4)
+                };
+                if !reserved {
                     resources.push((symbol, tone));
                 }
             }
@@ -374,25 +474,51 @@ pub(super) mod tests {
                 grid[symbol][second][k1] = x0.conj() / gain;
             }
         }
-        for (port, symbol, offset) in [
-            (0, 0, 1),
-            (1, 0, 4),
-            (2, 1, 4),
-            (3, 1, 1),
-            (0, 4, 4),
-            (1, 4, 1),
-        ] {
+        let pilot_placements: &[(usize, usize, usize)] = if extended_cp {
+            &[
+                (0, 0, 1),
+                (1, 0, 4),
+                (2, 1, 4),
+                (3, 1, 1),
+                (0, 3, 4),
+                (1, 3, 1),
+            ]
+        } else {
+            &[
+                (0, 0, 1),
+                (1, 0, 4),
+                (2, 1, 4),
+                (3, 1, 1),
+                (0, 4, 4),
+                (1, 4, 1),
+            ]
+        };
+        for &(port, symbol, offset) in pilot_placements {
             if port < ports {
-                for (index, value) in pilot_chips(symbol).into_iter().enumerate() {
+                for (index, value) in pilot_chips(symbol, extended_cp).into_iter().enumerate() {
                     grid[symbol][port][6 * index + offset] = value;
                 }
             }
         }
 
-        let mut iq = vec![Complex32::default(); 1014];
+        let (first_pbch, stride) = if extended_cp {
+            (
+                PSS_START + SYMBOL_SAMPLES + EXTENDED_PREFIX,
+                SYMBOL_SAMPLES + EXTENDED_PREFIX,
+            )
+        } else {
+            (FIRST_PBCH, SYMBOL_SAMPLES + SHORT_PREFIX)
+        };
+        let mut iq = vec![Complex32::default(); 1200];
         for (symbol, port_tones) in grid.iter().enumerate() {
-            let start = FIRST_PBCH + 137 * symbol;
-            let prefix = if symbol == 0 { 10 } else { 9 };
+            let start = first_pbch + stride * symbol;
+            let prefix = if extended_cp {
+                EXTENDED_PREFIX
+            } else if symbol == 0 {
+                10
+            } else {
+                9
+            };
             let tones: Vec<_> = (-36..=-1)
                 .chain(1..=36)
                 .enumerate()
@@ -430,7 +556,12 @@ pub(super) mod tests {
         {
             let iq = fixture(ports, cfo, 0);
             let block = demodulator
-                .extract(&iq, PSS_START.checked_add_signed(timing).unwrap(), PCI)
+                .extract(
+                    &iq,
+                    PSS_START.checked_add_signed(timing).unwrap(),
+                    PCI,
+                    false,
+                )
                 .unwrap();
             assert!((block.cfo_hz - cfo).abs() < 10.0, "{}", block.cfo_hz);
             let llrs = &block.llrs[index];
@@ -446,21 +577,44 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn recovers_extended_cp_soft_bits_for_all_port_counts() {
+        let mut demodulator = Demodulator::new();
+        for (index, ports) in [1, 2, 4].into_iter().enumerate() {
+            let iq = fixture_extended(ports, -2600.0, 0);
+            let block = demodulator.extract(&iq, PSS_START, PCI, true).unwrap();
+            assert_eq!(block.frame_bits, EXTENDED_CODED_BITS);
+            assert!((block.cfo_hz + 2600.0).abs() < 10.0, "{}", block.cfo_hz);
+            let llrs = &block.llrs[index];
+            for (bit_index, (&llr, &bit)) in llrs[..EXTENDED_CODED_BITS]
+                .iter()
+                .zip(&encoded_bits(0)[..EXTENDED_CODED_BITS])
+                .enumerate()
+            {
+                assert_eq!(llr < 0.0, bit == 1, "port count {ports}, bit {bit_index}");
+            }
+        }
+    }
+
+    #[test]
     fn accepts_the_last_complete_block_and_rejects_invalid_extents() {
         let mut demodulator = Demodulator::new();
         let iq = fixture(1, 1200.0, 0);
         let end_of_pbch = FIRST_PBCH + 3 * 137 + 128;
         assert!(
             demodulator
-                .extract(&iq[..end_of_pbch], PSS_START, PCI)
+                .extract(&iq[..end_of_pbch], PSS_START, PCI, false)
                 .is_some()
         );
-        assert!(demodulator.extract(&iq[..600], PSS_START, PCI).is_none());
-        assert!(demodulator.extract(&iq, usize::MAX, PCI).is_none());
-        assert!(demodulator.extract(&iq, PSS_START, 504).is_none());
         assert!(
             demodulator
-                .extract(&[Complex32::default(); 1000], PSS_START, PCI)
+                .extract(&iq[..600], PSS_START, PCI, false)
+                .is_none()
+        );
+        assert!(demodulator.extract(&iq, usize::MAX, PCI, false).is_none());
+        assert!(demodulator.extract(&iq, PSS_START, 504, false).is_none());
+        assert!(
+            demodulator
+                .extract(&[Complex32::default(); 1000], PSS_START, PCI, false)
                 .is_none()
         );
     }

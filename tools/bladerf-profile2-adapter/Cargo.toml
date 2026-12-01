@@ -6,6 +6,9 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Isolated profile-2 adapter boundary for bladeRF RF-observatory"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 bladerf-profile2-ipc = { path = "../../crates/bladerf-profile2-ipc" }

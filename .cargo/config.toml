@@ -1,0 +1,2 @@
+[alias]
+verify = "run --locked -p bladerf-lab --no-default-features -- verify"

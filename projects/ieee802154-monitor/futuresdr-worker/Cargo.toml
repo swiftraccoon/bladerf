@@ -7,6 +7,23 @@ description = "Bounded file-only FutureSDR IEEE 802.15.4 demodulation worker"
 
 [workspace]
 
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "deny"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+missing_panics_doc = "deny"
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
 [dependencies]
 anyhow = "1"
 clap = { features = ["derive"], version = "4" }

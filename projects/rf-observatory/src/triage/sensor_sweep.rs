@@ -61,6 +61,12 @@ impl Sensor {
         }
     }
 
+    /// Whether the capture contains the guarded channel and a full frame can fit.
+    pub(super) fn can_replay(self, center_hz: u64, channel_hz: u64, samples: u64) -> bool {
+        samples >= self.minimum_dwell_samples()
+            && Channel::new(self, center_hz, channel_hz).is_covered()
+    }
+
     fn minimum_dwell_samples(self) -> u64 {
         match self {
             Self::Efergy => efergy::MIN_SWEEP_SAMPLES,
@@ -77,9 +83,6 @@ impl Sensor {
 pub(crate) struct Args {
     /// Directory containing a completed sweep or series receipt and its saved IQ.
     capture_directory: PathBuf,
-    /// Read the capture as a repeated sweep series.
-    #[arg(long)]
-    series: bool,
     /// Known channel center in hertz. Required for RS41. Defaults to 433.55 MHz for Efergy,
     /// 915 MHz for WH51 and WS90, or 315 MHz for TPMS.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -551,13 +554,19 @@ pub(super) fn prepare<'a>(
 /// # Errors
 /// Returns an error if admission, budget validation, replay, final source
 /// verification or output publication fails, or the caller interrupts.
-pub(crate) fn run(root: &Path, args: Args, sensor: Sensor, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn run(
+    root: &Path,
+    kind: crate::identify::SweepKind,
+    args: Args,
+    sensor: Sensor,
+    stop: &AtomicBool,
+) -> Result<()> {
     check_stop(stop)?;
     let channel_hz = args
         .channel_hz
         .or_else(|| sensor.default_channel_hz())
         .context("--channel-hz is required for RS41 sweep replay")?;
-    let capture = CompletedCapture::open(&root.join(&args.capture_directory), args.series)?;
+    let capture = CompletedCapture::open(&root.join(&args.capture_directory), kind.is_series())?;
     let report = prepare(
         &capture,
         sensor,

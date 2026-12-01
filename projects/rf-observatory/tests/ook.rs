@@ -155,7 +155,9 @@ fn identify(root: &Path, channel_hz: u64, limit: usize, output: &str) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-ook",
+            "identify",
+            "iq",
+            "ook",
             IQ_FILE,
             "--center-hz",
             &CENTER_HZ.to_string(),
@@ -234,7 +236,9 @@ fn identify_sweep(root: &Path, max_samples: u64, output: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-ook-sweep",
+            "identify",
+            "sweep",
+            "ook",
             ".",
             "--channel-hz",
             &CHANNEL_HZ.to_string(),
@@ -251,7 +255,9 @@ fn replay_sweep(root: &Path, max_samples: u64, options: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "replay-sweep",
+            "identify",
+            "sweep",
+            "combined",
             ".",
             "--max-total-samples",
             &max_samples.to_string(),
@@ -651,7 +657,9 @@ fn efergy_and_ook_replay_one_shared_wideband_dwell() {
     let scalar = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-efergy",
+            "identify",
+            "iq",
+            "efergy",
             IQ_FILE,
             "--center-hz",
             &CENTER_HZ.to_string(),

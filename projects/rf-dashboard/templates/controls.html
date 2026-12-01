@@ -1,0 +1,43 @@
+{% if running || stopping %}
+  <div class="scan-summary"><span class="field-label">Selected signals</span><ul>
+  {% for signal in signals %}{% if signal.selected %}<li>{{ signal.name }}</li>{% endif %}{% endfor %}
+  </ul></div>
+{% endif %}
+{% if !stopping %}
+{% if running %}<details class="edit-scan" id="edit-{{ session_id }}" hx-preserve><summary>Edit scan targets</summary><p>Applying changes starts a new session after the current capture finishes.</p>{% endif %}
+  <form class="scan-form card" action="{% if running %}/configure{% else %}/start{% endif %}" method="post" id="scan-{% if running %}edit{% else %}start{% endif %}-{{ session_id }}"{% if !running %} hx-preserve{% endif %}>
+    <fieldset><legend>Scan targets</legend>
+      <div class="signal-grid">{% for signal in signals %}
+        <label class="target"><input type="checkbox" name="{{ signal.field }}" value="true"{% if signal.selected %} checked{% endif %}>
+        <span><strong>{{ signal.name }}</strong><small>{{ signal.frequency }}</small></span></label>
+      {% endfor %}</div>
+    </fieldset>
+    <div class="scan-footer"><details class="tune-inputs"><summary>Adjust tuning</summary>
+      <div class="frequencies">
+        <label>2.4 GHz center (MHz)<input type="number" min="2400" max="2480" name="center_mhz" value="{{ plan.center_mhz }}" required></label>
+        <label>LTE carrier (Hz)<input type="number" min="70000000" max="6000000000" step="100000" name="lte_hz" value="{{ plan.lte_hz }}" required></label>
+        <label>LTE raster scan<input type="checkbox" name="lte_raster" value="true"{% if plan.lte_raster %} checked{% endif %}></label>
+        <label>LTE raster lower (Hz)<input type="number" min="70000000" max="6000000000" step="100000" name="lte_lower_hz" value="{{ plan.lte_lower_hz }}" required></label>
+        <label>LTE raster upper (Hz)<input type="number" min="70000000" max="6000000000" step="100000" name="lte_upper_hz" value="{{ plan.lte_upper_hz }}" required></label>
+        <label>5G NR SS reference (Hz)<input type="number" min="70000000" max="6000000000" name="nr_hz" value="{{ plan.nr_hz }}" required></label>
+        <label>5G NR subcarrier spacing (kHz)<select name="nr_scs_khz">{% for spacing in [15u32,30u32] %}<option value="{{ spacing }}"{% if plan.nr_scs_khz == *spacing %} selected{% endif %}>{{ spacing }}</option>{% endfor %}</select></label>
+        <label>5G NR raster scan<input type="checkbox" name="nr_raster" value="true"{% if plan.nr_raster %} checked{% endif %}></label>
+        <label>5G NR raster lower (Hz)<input type="number" min="70000000" max="6000000000" name="nr_lower_hz" value="{{ plan.nr_lower_hz }}" required></label>
+        <label>5G NR raster upper, exclusive (Hz)<input type="number" min="70000000" max="6000000000" name="nr_upper_hz" value="{{ plan.nr_upper_hz }}" required></label>
+        <label>NR raster 15 kHz<input type="checkbox" name="nr_scs15" value="true"{% if plan.nr_scs15 %} checked{% endif %}></label>
+        <label>NR raster 30 kHz<input type="checkbox" name="nr_scs30" value="true"{% if plan.nr_scs30 %} checked{% endif %}></label>
+        <label>APRS (Hz)<input type="number" min="70000000" max="6000000000" name="aprs_hz" value="{{ plan.aprs_hz }}" required></label>
+        <label>AIS (Hz)<input type="number" min="70000000" max="6000000000" name="ais_hz" value="{{ plan.ais_hz }}" required></label>
+        <label>TPMS (Hz)<input type="number" min="70000000" max="6000000000" name="tpms_hz" value="{{ plan.tpms_hz }}" required></label>
+        <label>OOK sensors (Hz)<input type="number" min="70000000" max="6000000000" name="ook_hz" value="{{ plan.ook_hz }}" required></label>
+        <label>LoRa (Hz)<input type="number" min="70000000" max="4294967295" name="lora_hz" value="{{ plan.lora_hz }}" required></label>
+        <label>LoRa bandwidth (Hz)<select name="lora_bandwidth_hz">{% for bw in [125000u32,250000u32,500000u32] %}<option value="{{ bw }}"{% if plan.lora_bandwidth_hz == *bw %} selected{% endif %}>{{ bw }}</option>{% endfor %}</select></label>
+        <label>LoRa packet dwell (ms)<input type="number" min="1" max="3000" name="lora_dwell_ms" value="{{ plan.lora_dwell_ms }}" required></label>
+        <label>LoRa sync word (43 for Meshtastic, 52 for LoRaWAN)<input type="number" min="0" max="255" name="lora_sync_word" value="{{ plan.lora_sync_word }}" required></label>
+        <label>LoRa spreading factor<input type="number" min="7" max="12" name="lora_sf" value="{{ plan.lora_sf }}" required></label>
+      </div><p>IEEE 802.15.4 requires a capture center from 2,433 to 2,437 MHz. ADS-B uses 1,090 MHz.</p>
+    </details>
+    <button class="action start" id="start" type="submit"><i aria-hidden="true"></i>{% if running %}Apply changes{% else %}Start monitoring{% endif %}</button></div>
+  </form>
+{% if running %}</details>{% endif %}
+{% endif %}

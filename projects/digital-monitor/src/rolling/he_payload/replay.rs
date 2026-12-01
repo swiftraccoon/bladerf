@@ -170,7 +170,7 @@ fn read_clip(archive: &mut Archive, manifest: &Manifest) -> Result<Clip> {
         "HE clip has an invalid IQ extent or capture settings"
     );
     ensure!(
-        matches!(direct["schema_version"].as_u64(), Some(1 | 2))
+        matches!(direct["schema_version"].as_u64(), Some(1..=3))
             && direct["operation"].as_str() == Some("rolling_direct_decode")
             && direct["source_format"].as_str() == Some(NORMALIZED_SC16_Q11_FORMAT)
             && required_u64(&direct, "sample_rate_hz")? == SAMPLE_RATE_HZ

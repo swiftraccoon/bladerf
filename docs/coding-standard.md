@@ -229,6 +229,14 @@ parsers, conversions, result validation, and analysis. Use on-device checks for
 interrupt timing, scheduling, peripheral behavior, power transitions, and radio
 interactions. Compilation and emulation are useful evidence with narrower scope.
 
+Inherit the root manifest's workspace lints in every member. Standalone
+workers enforce the equivalent policy in their own manifests and run on
+their own pinned toolchains. Deny undocumented unsafe blocks, unsafe operations
+outside explicit unsafe blocks, unjustified allow attributes, undocumented public
+panic paths, debug macros, unfinished implementations and broken or private
+Rustdoc links. Limit unsafe code to a reviewed ABI boundary. Verify all
+feature configurations with [the host gate](VERIFYING.md).
+
 Review compiler and Clippy warnings. Scope a needed lint suppression to its
 actual cause and document the reason. Do not impose a global warning denial
 without checking the pinned toolchain and generated/vendor code. Do not add

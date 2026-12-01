@@ -20,7 +20,7 @@ features, both enabled by default:
 | Feature | Function | Native prerequisites |
 | --- | --- | --- |
 | `radio` | Receive capture and finite stream checks through `soapysdr` | SoapySDR development files, SoapyBladeRF plugin, libbladeRF, C toolchain for `ring` |
-| `analysis` | IQ statistics and FFT/PNG plots | Native font support used by Plotters |
+| `analysis` | IQ statistics and FFT/PNG plots | Cairo with PNG and platform font support for the Plotters Cairo backend |
 | Neither | Diagnostics, verified image downloads and setup commands | A host C linker and the external tools invoked by the selected command |
 
 The native integration baseline is **SoapySDR 0.8.1**, **SoapyBladeRF 0.4.3** and
@@ -96,10 +96,10 @@ that adds closed legacy, HT-BCC and HT-LDPC failure counters. The
 [Barker equalization patch](../patches/libcrafter-dsss-barker-equalization.patch)
 adds a trained fallback for 1 and 2 Mbps DSSS. The
 [HE signal patch](../patches/libcrafter-he20-su-signal.patch) provides the HE20
-header diagnostic API used by the decoder. A separate
-[Rust-2021 formatting-boundary patch](../patches/libcrafter-rustfmt-boundary.patch)
-prevents root stable-workspace formatting checks from restyling the nested
-upstream repository; it changes no compiled code.
+header diagnostic API used by the decoder. The
+[upstream formatting boundary](../repos/rustfmt.toml) preserves each upstream
+crate's Cargo edition and local formatting configuration, including before
+the decoder patches are applied.
 
 ```sh
 cargo build --locked -p wifi-monitor --release

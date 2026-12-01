@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Decoded archive · RF Observatory</title><link rel="stylesheet" href="/assets/console.css"></head>
+<body><header class="masthead"><div class="wrap masthead-inner"><a class="brand" href="/">RF Observatory</a></div></header>
+<main class="wrap record-page"><a href="/">← Live monitor</a><h1>Decoded archive</h1>
+<p>Browse recent findings or download the full decoder output as gzip-compressed JSON Lines. Each line contains one decoded observation with its source fields and acquisition context.</p>
+{% if entries.is_empty() %}<p>No findings have been archived yet.</p>{% else %}
+<table><caption class="sr-only">Most recent archived results</caption><thead><tr><th>Session start (UTC)</th><th>Capture</th><th>Decoded data</th></tr></thead><tbody>
+{% for item in entries %}<tr><td data-label="Session start">{{ item.session_time }}</td><td data-label="Capture">{% if item.file.segment %}Segment{% else %}Visit{% endif %} {{ item.file.ordinal }}</td><td data-label="Decoded data"><a href="/archive/{{ item.file.name }}/records">View records</a> · <a href="/archive/{{ item.file.name }}">JSONL.gz · {{ item.file.bytes }} bytes</a></td></tr>{% endfor %}
+</tbody></table>{% endif %}{% if let Some(cursor) = next %}<nav class="pagination"><a href="?before={{ cursor }}">Older captures</a></nav>{% endif %}</main></body></html>

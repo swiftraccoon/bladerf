@@ -223,7 +223,7 @@ The RF observatory's build workflow selects **23.1.1** and begins with the
 unmodified pinned design as its baseline.
 The Nios II compiler's presence does not establish availability of the required
 `altera_nios2_gen2` processor generator. The
-[channel-bank build guide](../projects/rf-observatory/docs/gateware.md#quartus-baseline-and-custom-image-build)
+[channel-bank build guide](../projects/rf-observatory/docs/fpga-build.md#quartus-baseline-and-custom-image-build)
 explains the IP generation requirement and baseline procedure.
 
 Start with the [micro hosted top level](../repos/bladeRF/hdl/fpga/platforms/bladerf-micro/vhdl/bladerf-hosted.vhd),

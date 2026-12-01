@@ -30,9 +30,6 @@ const _: () = assert!(1_000_000_000u32.is_multiple_of(SAMPLE_RATE));
 pub(crate) struct Args {
     /// Directory containing a completed sweep or series receipt and its saved IQ.
     capture_directory: PathBuf,
-    /// Read the capture as a repeated sweep series.
-    #[arg(long)]
-    series: bool,
     /// Maximum original-rate IQ samples to replay from each eligible dwell.
     #[arg(long, default_value_t = MAX_SAMPLES, value_parser = clap::value_parser!(u64).range(1..=MAX_SAMPLES))]
     max_samples_per_dwell: u64,
@@ -347,9 +344,14 @@ pub(super) fn prepare<'a>(
 /// # Errors
 /// Returns an error for an invalid or changed source, an excessive replay plan,
 /// invalid IQ, interruption, or publication failure.
-pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn identify(
+    root: &Path,
+    kind: crate::identify::SweepKind,
+    args: Args,
+    stop: &AtomicBool,
+) -> Result<()> {
     check_stop(stop)?;
-    let capture = CompletedCapture::open(&root.join(args.capture_directory), args.series)?;
+    let capture = CompletedCapture::open(&root.join(args.capture_directory), kind.is_series())?;
     let report = prepare(
         &capture,
         args.max_samples_per_dwell,

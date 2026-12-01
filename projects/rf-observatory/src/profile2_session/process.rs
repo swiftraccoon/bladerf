@@ -33,13 +33,13 @@ use bladerf_profile2_session_ipc::{
     REQUIRED_STOCK_BYTES, REQUIRED_STOCK_SHA256, ReadRegister, ReceiveChannel, ReceivePlan,
     SOURCE_BANDWIDTH_HZ, SOURCE_SAMPLE_RATE_HZ, ServerMode, SessionClient, ShadowChannel,
 };
-use chrono::{SecondsFormat, Utc};
 use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use time::UtcDateTime;
 
 use super::{RecoveryDevice, SessionDevice, SessionFactory, SessionPlan};
 use crate::profile2_control::{
@@ -1589,6 +1589,19 @@ fn preflight_terminal_facts(preflight: &PublicationPreflightFacts) -> Value {
     })
 }
 
+/// Preserve millisecond precision when producing an infallible terminal receipt.
+fn session_timestamp() -> String {
+    let now = UtcDateTime::now();
+    format!(
+        "{}T{:02}:{:02}:{:02}.{:03}Z",
+        now.date(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond()
+    )
+}
+
 fn success_terminal_report(
     success: &super::SessionSuccess<ProcessSummary>,
     capture: PublishedFile,
@@ -1601,7 +1614,7 @@ fn success_terminal_report(
         "schema_version": 1,
         "outcome": "success",
         "started_utc": started_utc,
-        "finished_utc": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "finished_utc": session_timestamp(),
         "restoration": restoration_label(success.restoration),
         "board_state_known_stock": matches!(
             success.restoration,
@@ -1692,7 +1705,7 @@ impl SessionPublication {
             stage,
             stop,
             requested_plan,
-            started_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            started_utc: session_timestamp(),
             preflight: None,
             capture_disposition: CaptureDisposition::None,
             capture: None,
@@ -1888,7 +1901,7 @@ impl SessionPublication {
             "schema_version": 1,
             "outcome": "failure",
             "started_utc": self.started_utc,
-            "finished_utc": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            "finished_utc": session_timestamp(),
             "restoration": restoration_label(restoration),
             "board_state_known_stock": matches!(
                 restoration,

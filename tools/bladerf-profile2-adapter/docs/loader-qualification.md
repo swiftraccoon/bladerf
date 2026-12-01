@@ -48,7 +48,7 @@ function or USB, FPGA, RF, capture, bias-tee, flash or TX operation. A supplied
 digest is not provenance, so use the separately trusted build and controlled
 runtime in the [library guide](native-library.md). The loader fixtures below
 add a killable protocol process. For an attached device, use the RF-observatory
-[guarded capture procedure](../../../projects/rf-observatory/docs/guide.md#guarded-profile-2-ram-capture)
+[guarded capture procedure](../../../projects/rf-observatory/docs/fpga-capture.md#guarded-profile-2-ram-capture)
 to run the supervised session binding.
 
 ## Killable loader fixture processes

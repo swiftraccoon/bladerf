@@ -11,10 +11,12 @@
 //! Failure retains diagnostics and vectors. Only complete success publishes
 //! result.json; a partial synthesis file is not evidence of successful synthesis.
 
+mod stages;
+
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -27,6 +29,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::dsp::{CIC_DECIMATION, FixedBank, Iq16, MAX_CHANNELS, SIN_Q15};
+use crate::{json_file, new_file};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct VerificationSummary {
@@ -129,23 +132,6 @@ const PROFILE2_HDL_GOLDEN_PREFIX: [u8; 64] = [
     0x46, 0x52, 0x42, 0x4f, 0x28, 0x20, 0x02, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
-
-fn new_file(path: &Path) -> Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("create {} without replacement", path.display()))
-}
-
-fn json_file(path: &Path, value: &impl Serialize) -> Result<()> {
-    let mut file = new_file(path)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(())
-}
 
 struct OwnedProcess {
     child: Child,
@@ -611,44 +597,7 @@ fn verify_wishbone_qsys_address_contract(workspace: &Path) -> Result<()> {
     check_wishbone_qsys_address_contract(&source)
 }
 
-fn verify_inner(
-    workspace: &Path,
-    output: &Path,
-    timeout: Duration,
-    stop: &AtomicBool,
-) -> Result<VerificationSummary> {
-    ensure!(
-        !timeout.is_zero() && timeout <= Duration::from_secs(3600),
-        "verification timeout must be positive and at most one hour"
-    );
-    let deadline = Instant::now() + timeout;
-    let sources = workspace
-        .join("projects/rf-observatory/hdl")
-        .canonicalize()
-        .context("locate channel-bank HDL sources")?;
-    let output = output.canonicalize()?;
-    for entry in fs::read_dir(&output)? {
-        ensure!(
-            entry?.file_name() == "request.json",
-            "verification requires a fresh output directory"
-        );
-    }
-    ensure!(
-        sources.as_os_str().as_encoded_bytes().len() <= 4096
-            && output.as_os_str().as_encoded_bytes().len() <= 4096,
-        "verification paths exceed the 4096-byte tool boundary"
-    );
-    verify_wishbone_qsys_address_contract(workspace)?;
-    let work = output.join("ghdl-work");
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&work)
-        .context("create fresh GHDL work directory")?;
-    let altera_mf_work = work.join("altera_mf");
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&altera_mf_work)
-        .context("create isolated GHDL altera_mf work library")?;
+fn write_plan(output: &Path, timeout: Duration) -> Result<()> {
     json_file(
         &output.join("verification-plan.json"),
         &json!({
@@ -728,684 +677,72 @@ fn verify_inner(
             "hardware_access":false,
             "scope":"generic synthesis plus bounded bit-exact, protocol and unrelated-clock RTL simulation"
         }),
-    )?;
-    let mut stages = vec![run_ghdl(
-        "version",
-        &args(&["--version"]),
-        &work,
-        &output,
+    )
+}
+
+fn verify_inner(
+    workspace: &Path,
+    output: &Path,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<VerificationSummary> {
+    ensure!(
+        !timeout.is_zero() && timeout <= Duration::from_secs(3600),
+        "verification timeout must be positive and at most one hour"
+    );
+    let deadline = Instant::now() + timeout;
+    let sources = workspace
+        .join("projects/rf-observatory/hdl")
+        .canonicalize()
+        .context("locate channel-bank HDL sources")?;
+    let output = output.canonicalize()?;
+    for entry in fs::read_dir(&output)? {
+        ensure!(
+            entry?.file_name() == "request.json",
+            "verification requires a fresh output directory"
+        );
+    }
+    ensure!(
+        sources.as_os_str().as_encoded_bytes().len() <= 4096
+            && output.as_os_str().as_encoded_bytes().len() <= 4096,
+        "verification paths exceed the 4096-byte tool boundary"
+    );
+    verify_wishbone_qsys_address_contract(workspace)?;
+    let work = output.join("ghdl-work");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&work)
+        .context("create fresh GHDL work directory")?;
+    let altera_mf_work = work.join("altera_mf");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&altera_mf_work)
+        .context("create isolated GHDL altera_mf work library")?;
+    write_plan(&output, timeout)?;
+    let mut suite = stages::Suite {
+        workspace,
+        sources: &sources,
+        work: &work,
+        output: &output,
         deadline,
         stop,
-        false,
-    )?];
+        completed: Vec::new(),
+    };
+    suite.command("version", &args(&["--version"]))?;
     let mut version = String::new();
     File::open(output.join("version.log"))?
         .take(4096)
         .read_to_string(&mut version)?;
     let version = version.lines().next().unwrap_or("unknown").to_owned();
-    let mut altera_mf_work_arg = OsString::from("--workdir=");
-    altera_mf_work_arg.push(&altera_mf_work);
-    stages.push(run_ghdl(
-        "analyze-wishbone-fifo-model",
-        &[
-            "-a".into(),
-            "--std=08".into(),
-            "--work=altera_mf".into(),
-            altera_mf_work_arg,
-            sources
-                .join("rf_wishbone_dcfifo_model.vhd")
-                .into_os_string(),
-        ],
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let mut altera_mf_path = OsString::from("-P");
-    altera_mf_path.push(&altera_mf_work);
-    stages.push(run_ghdl(
-        "analyze-wishbone-master-contract",
-        &[
-            "-a".into(),
-            "--std=08".into(),
-            altera_mf_path.clone(),
-            workspace
-                .join("repos/bladeRF/hdl/fpga/ip/nuand/wishbone_master/vhdl/wishbone_master.vhd")
-                .into_os_string(),
-            sources
-                .join("rf_wishbone_master_contract_tb.vhd")
-                .into_os_string(),
-        ],
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "elaborate-wishbone-master-contract",
-        &[
-            "-e".into(),
-            "--std=08".into(),
-            altera_mf_path.clone(),
-            "rf_wishbone_master_contract_tb".into(),
-        ],
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "simulate-wishbone-master-contract",
-        &[
-            "-r".into(),
-            "--std=08".into(),
-            altera_mf_path.clone(),
-            "rf_wishbone_master_contract_tb".into(),
-            "--assert-level=error".into(),
-        ],
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let mut profile2_analysis = args(&["-a", "--std=08"]);
-    for name in [
-        "rf_observatory_p.vhd",
-        "rf_profile2_p.vhd",
-        "rf_profile2_wb_registers.vhd",
-        "rf_profile2_wb_registers_tb.vhd",
-        "rf_profile2_wishbone_integration_tb.vhd",
-    ] {
-        profile2_analysis.push(sources.join(name).into_os_string());
-    }
-    profile2_analysis.insert(2, altera_mf_path.clone());
-    stages.push(run_ghdl(
-        "analyze-profile2-registers",
-        &profile2_analysis,
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    for (elaborate_name, simulate_name, entity) in [
-        (
-            "elaborate-profile2-registers",
-            "simulate-profile2-registers",
-            "rf_profile2_wb_registers_tb",
-        ),
-        (
-            "elaborate-profile2-wishbone-integration",
-            "simulate-profile2-wishbone-integration",
-            "rf_profile2_wishbone_integration_tb",
-        ),
-    ] {
-        stages.push(run_ghdl(
-            elaborate_name,
-            &[
-                "-e".into(),
-                "--std=08".into(),
-                altera_mf_path.clone(),
-                entity.into(),
-            ],
-            &work,
-            &output,
-            deadline,
-            stop,
-            false,
-        )?);
-        stages.push(run_ghdl(
-            simulate_name,
-            &[
-                "-r".into(),
-                "--std=08".into(),
-                altera_mf_path.clone(),
-                entity.into(),
-                "--assert-level=error".into(),
-            ],
-            &work,
-            &output,
-            deadline,
-            stop,
-            false,
-        )?);
-    }
-    stages.push(run_ghdl(
-        "synthesize-profile2-registers",
-        &args(&["--synth", "--std=08", "rf_profile2_wb_registers"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        true,
-    )?);
-    let mut profile2_control_analysis = args(&["-a", "--std=08", "-frelaxed-rules"]);
-    for source in [
-        workspace.join("repos/bladeRF/hdl/fpga/ip/nuand/synthesis/synchronizer.vhd"),
-        sources.join("rf_profile2_control_cdc.vhd"),
-        sources.join("rf_profile2_control_cdc_tb.vhd"),
-        sources.join("rf_profile2_control_path_tb.vhd"),
-    ] {
-        profile2_control_analysis.push(source.into_os_string());
-    }
-    stages.push(run_ghdl(
-        "analyze-profile2-control-cdc",
-        &profile2_control_analysis,
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    for (elaborate_name, simulate_name, entity) in [
-        (
-            "elaborate-profile2-control-cdc",
-            "simulate-profile2-control-cdc",
-            "rf_profile2_control_cdc_tb",
-        ),
-        (
-            "elaborate-profile2-control-path",
-            "simulate-profile2-control-path",
-            "rf_profile2_control_path_tb",
-        ),
-    ] {
-        stages.push(run_ghdl(
-            elaborate_name,
-            &args(&["-e", "--std=08", "-frelaxed-rules", entity]),
-            &work,
-            &output,
-            deadline,
-            stop,
-            false,
-        )?);
-        stages.push(run_ghdl(
-            simulate_name,
-            &args(&[
-                "-r",
-                "--std=08",
-                "-frelaxed-rules",
-                entity,
-                "--assert-level=error",
-            ]),
-            &work,
-            &output,
-            deadline,
-            stop,
-            false,
-        )?);
-    }
-    for (stage_name, control_half_period_ps, rx_half_period_ps, rx_phase_ps) in [
-        ("simulate-profile2-control-cdc-rx-fast", 8500, 4000, 700),
-        ("simulate-profile2-control-cdc-near-rate", 5000, 5100, 1150),
-    ] {
-        let mut command = args(&[
-            "-r",
-            "--std=08",
-            "-frelaxed-rules",
-            "rf_profile2_control_cdc_tb",
-        ]);
-        command.push(format!("-gG_CONTROL_HALF_PERIOD_PS={control_half_period_ps}").into());
-        command.push(format!("-gG_RX_HALF_PERIOD_PS={rx_half_period_ps}").into());
-        command.push(format!("-gG_RX_PHASE_PS={rx_phase_ps}").into());
-        command.push("--assert-level=error".into());
-        stages.push(run_ghdl(
-            stage_name, &command, &work, &output, deadline, stop, false,
-        )?);
-    }
-    stages.push(run_ghdl(
-        "synthesize-profile2-control-cdc",
-        &args(&[
-            "--synth",
-            "--std=08",
-            "-frelaxed-rules",
-            "rf_profile2_control_cdc",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        true,
-    )?);
-    let mut analyze = args(&["-a", "--std=08"]);
-    for name in [
-        "rf_observatory_p.vhd",
-        "rf_channel_bank.vhd",
-        "rf_channel_bank_tb.vhd",
-        "rf_channel_bank_pipeline_tb.vhd",
-        "rf_channel_framer.vhd",
-        "rf_channel_framer_tb.vhd",
-        "rf_channel_framer_contract_tb.vhd",
-    ] {
-        analyze.push(sources.join(name).into_os_string());
-    }
-    stages.push(run_ghdl(
-        "analyze", &analyze, &work, &output, deadline, stop, false,
-    )?);
-    stages.push(run_ghdl(
-        "elaborate",
-        &args(&["-e", "--std=08", "rf_channel_bank_tb"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let mut summaries = Vec::new();
-    for case in CASES {
-        ensure!(
-            !stop.load(Ordering::Relaxed) && Instant::now() < deadline,
-            "verification cancelled or timed out while generating vectors"
-        );
-        let summary = write_vectors(case, &output)?;
-        let actual = output.join(format!("{}.actual.txt", case.name));
-        // The bench opens write_mode; pre-create our empty destination so its
-        // permissions remain private and pre-existing destinations are refused.
-        drop(new_file(&actual)?);
-        let mut command = args(&["-r", "--std=08", "rf_channel_bank_tb"]);
-        command.push(format!("-gG_INPUT_FILE=../{}.input.txt", case.name).into());
-        command.push(format!("-gG_OUTPUT_FILE=../{}.actual.txt", case.name).into());
-        command.push("--assert-level=error".into());
-        stages.push(run_ghdl(
-            case.name, &command, &work, &output, deadline, stop, false,
-        )?);
-        compare_vectors(
-            &output.join(format!("{}.expected.txt", case.name)),
-            &actual,
-            summary.output_frames,
-        )
-        .with_context(|| format!("compare {}", case.name))?;
-        summaries.push(summary);
-    }
-    stages.push(run_ghdl(
-        "elaborate-pipeline-contract",
-        &args(&["-e", "--std=08", "rf_channel_bank_pipeline_tb"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "simulate-pipeline-contract",
-        &args(&[
-            "-r",
-            "--std=08",
-            "rf_channel_bank_pipeline_tb",
-            "--assert-level=error",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let transport_case = Case {
-        name: "framed-q11",
-        words: crate::transport::PROFILE_WORDS,
-        samples: 6003,
-        pattern: Pattern::NativeQ11,
-    };
-    let transport_summary = write_vectors(transport_case, &output)?;
-    let actual = output.join("framed-q11.actual.txt");
-    drop(new_file(&actual)?);
-    stages.push(run_ghdl(
-        "elaborate-framer",
-        &args(&["-e", "--std=08", "rf_channel_framer_tb"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "simulate-framer",
-        &args(&[
-            "-r",
-            "--std=08",
-            "rf_channel_framer_tb",
-            "-gG_INPUT_FILE=../framed-q11.input.txt",
-            "-gG_OUTPUT_FILE=../framed-q11.actual.txt",
-            "--assert-level=error",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let transport_records =
-        compare_transport(transport_case, &actual, &output.join("framed-q11.sc16"))?;
-    summaries.push(transport_summary);
-    stages.push(run_ghdl(
-        "elaborate-contract",
-        &args(&["-e", "--std=08", "rf_channel_framer_contract_tb"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "simulate-contract",
-        &args(&[
-            "-r",
-            "--std=08",
-            "rf_channel_framer_contract_tb",
-            "--assert-level=error",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let mut profile2_framer_analysis = args(&["-a", "--std=08"]);
-    for name in [
-        "rf_profile2_framer.vhd",
-        "rf_profile2_framer_tb.vhd",
-        "rf_profile2_framer_contract_tb.vhd",
-    ] {
-        profile2_framer_analysis.push(sources.join(name).into_os_string());
-    }
-    stages.push(run_ghdl(
-        "analyze-profile2-framer",
-        &profile2_framer_analysis,
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let profile2_transport_case = Case {
-        name: "profile2-framed-q11",
-        words: PROFILE2_GOLDEN_WORDS,
-        samples: 6003,
-        pattern: Pattern::NativeQ11,
-    };
-    let profile2_transport_summary = write_vectors(profile2_transport_case, &output)?;
-    let profile2_actual = output.join("profile2-framed-q11.actual.txt");
-    drop(new_file(&profile2_actual)?);
-    stages.push(run_ghdl(
-        "elaborate-profile2-framer",
-        &args(&["-e", "--std=08", "rf_profile2_framer_tb"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "simulate-profile2-framer",
-        &args(&[
-            "-r",
-            "--std=08",
-            "rf_profile2_framer_tb",
-            "-gG_INPUT_FILE=../profile2-framed-q11.input.txt",
-            "-gG_OUTPUT_FILE=../profile2-framed-q11.actual.txt",
-            "--assert-level=error",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let profile2_transport_records = compare_profile2_transport(
-        profile2_transport_case,
-        &profile2_actual,
-        &output.join("profile2-framed-q11.sc16"),
-    )?;
-    summaries.push(profile2_transport_summary);
-    stages.push(run_ghdl(
-        "elaborate-profile2-framer-contract",
-        &args(&["-e", "--std=08", "rf_profile2_framer_contract_tb"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "simulate-profile2-framer-contract",
-        &args(&[
-            "-r",
-            "--std=08",
-            "rf_profile2_framer_contract_tb",
-            "--assert-level=error",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    let mut profile2_integration_analysis = args(&["-a", "--std=08", "-frelaxed-rules"]);
-    for name in [
-        // rf_observatory_p is deliberately reanalyzed with the numerical core
-        // after the earlier control tests, so refresh its dependent control
-        // entities before binding the complete wrapper.
-        "rf_profile2_wb_registers.vhd",
-        "rf_profile2_control_cdc.vhd",
-        "rf_profile2_init_reset.vhd",
-        "rf_profile2_init_reset_tb.vhd",
-        "rf_profile2_slot_packer.vhd",
-        "rf_profile2_slot_packer_tb.vhd",
-        "rf_profile2_integration.vhd",
-        "rf_profile2_integration_tb.vhd",
-    ] {
-        profile2_integration_analysis.push(sources.join(name).into_os_string());
-    }
-    stages.push(run_ghdl(
-        "analyze-profile2-integration",
-        &profile2_integration_analysis,
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    for (elaborate_name, simulate_name, entity) in [
-        (
-            "elaborate-profile2-init-reset",
-            "simulate-profile2-init-reset",
-            "rf_profile2_init_reset_tb",
-        ),
-        (
-            "elaborate-profile2-slot-packer",
-            "simulate-profile2-slot-packer",
-            "rf_profile2_slot_packer_tb",
-        ),
-        (
-            "elaborate-profile2-integration",
-            "simulate-profile2-integration",
-            "rf_profile2_integration_tb",
-        ),
-    ] {
-        stages.push(run_ghdl(
-            elaborate_name,
-            &args(&["-e", "--std=08", "-frelaxed-rules", entity]),
-            &work,
-            &output,
-            deadline,
-            stop,
-            false,
-        )?);
-        stages.push(run_ghdl(
-            simulate_name,
-            &args(&[
-                "-r",
-                "--std=08",
-                "-frelaxed-rules",
-                entity,
-                "--assert-level=error",
-            ]),
-            &work,
-            &output,
-            deadline,
-            stop,
-            false,
-        )?);
-    }
-    let mut vendor_analysis = args(&["-a", "--std=08", "-frelaxed-rules"]);
-    for source in [
-        "hdl/fpga/ip/nuand/synthesis/fifo_readwrite_p.vhd",
-        "hdl/fpga/platforms/common/bladerf/vhdl/fx3_gpif_p.vhd",
-        "hdl/fpga/ip/nuand/synthesis/fifo_writer.vhd",
-    ] {
-        vendor_analysis.push(
-            workspace
-                .join("repos/bladeRF")
-                .join(source)
-                .into_os_string(),
-        );
-    }
-    vendor_analysis.push(sources.join("rf_channel_fifo_tb.vhd").into_os_string());
-    stages.push(run_ghdl(
-        "analyze-native-fifo",
-        &vendor_analysis,
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "elaborate-native-fifo",
-        &args(&["-e", "--std=08", "-frelaxed-rules", "rf_channel_fifo_tb"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "simulate-native-fifo",
-        &args(&[
-            "-r",
-            "--std=08",
-            "-frelaxed-rules",
-            "rf_channel_fifo_tb",
-            "--assert-level=error",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "analyze-trigger-diagnostic",
-        &[
-            "-a".into(),
-            "--std=08".into(),
-            sources
-                .join("rf_channel_trigger_cdc_tb.vhd")
-                .into_os_string(),
-        ],
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "elaborate-trigger-diagnostic",
-        &args(&[
-            "-e",
-            "--std=08",
-            "-frelaxed-rules",
-            "rf_channel_trigger_cdc_tb",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "simulate-trigger-diagnostic",
-        &args(&[
-            "-r",
-            "--std=08",
-            "-frelaxed-rules",
-            "rf_channel_trigger_cdc_tb",
-            "--assert-level=error",
-        ]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        false,
-    )?);
-    stages.push(run_ghdl(
-        "synthesize",
-        &args(&["--synth", "--std=08", "rf_channel_bank"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        true,
-    )?);
-    stages.push(run_ghdl(
-        "synthesize-framer",
-        &args(&["--synth", "--std=08", "rf_channel_framer"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        true,
-    )?);
-    stages.push(run_ghdl(
-        "synthesize-profile2-framer",
-        &args(&["--synth", "--std=08", "rf_profile2_framer"]),
-        &work,
-        &output,
-        deadline,
-        stop,
-        true,
-    )?);
-    for (stage_name, entity) in [
-        ("synthesize-profile2-init-reset", "rf_profile2_init_reset"),
-        ("synthesize-profile2-slot-packer", "rf_profile2_slot_packer"),
-        ("synthesize-profile2-integration", "rf_profile2_integration"),
-    ] {
-        stages.push(run_ghdl(
-            stage_name,
-            &args(&["--synth", "--std=08", "-frelaxed-rules", entity]),
-            &work,
-            &output,
-            deadline,
-            stop,
-            true,
-        )?);
-    }
-    ensure!(
-        fs::metadata(output.join("synthesize.netlist.vhd"))?.len() > 0
-            && fs::metadata(output.join("synthesize-framer.netlist.vhd"))?.len() > 0,
-        "GHDL emitted an empty generic synthesis netlist"
-    );
-    ensure!(
-        fs::metadata(output.join("synthesize-profile2-registers.netlist.vhd"))?.len() > 0,
-        "GHDL emitted an empty profile-2 register netlist"
-    );
-    ensure!(
-        fs::metadata(output.join("synthesize-profile2-control-cdc.netlist.vhd"))?.len() > 0,
-        "GHDL emitted an empty profile-2 control CDC netlist"
-    );
-    ensure!(
-        fs::metadata(output.join("synthesize-profile2-framer.netlist.vhd"))?.len() > 0,
-        "GHDL emitted an empty profile-2 framer netlist"
-    );
-    for name in ["init-reset", "slot-packer", "integration"] {
-        ensure!(
-            fs::metadata(output.join(format!("synthesize-profile2-{name}.netlist.vhd")))?.len() > 0,
-            "GHDL emitted an empty profile-2 {name} netlist"
-        );
-    }
+    suite.registers(&altera_mf_work)?;
+    suite.control()?;
+    let mut summaries = suite.channel_bank()?;
+    let (profile1, transport_records) = suite.profile1_transport()?;
+    let (profile2, profile2_transport_records) = suite.profile2_transport()?;
+    summaries.extend([profile1, profile2]);
+    suite.integration()?;
+    suite.fifo_and_trigger()?;
+    suite.synthesis()?;
     ensure!(
         !stop.load(Ordering::Relaxed) && Instant::now() < deadline,
         "verification cancelled or exceeded its time budget"
@@ -1434,7 +771,7 @@ fn verify_inner(
         profile2_strict_stream_parser_passed: true,
         profile2_host_control_contract_passed: true,
         cases: summaries,
-        stages,
+        stages: suite.completed,
         numeric_model: "four Q1.15 NCO mixers, signed 48-bit wrapping CIC3/R20, arithmetic shift13, saturated i16 with clipping flags",
         generic_synthesis_passed: true,
         quartus_fitted: false,

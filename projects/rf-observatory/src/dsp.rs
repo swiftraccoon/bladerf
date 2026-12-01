@@ -477,6 +477,41 @@ fn advance_lte_phase(phase: &mut usize) -> Option<usize> {
     Some(*phase)
 }
 
+/// 20 MSps to 500 kSps GSM channel used before symbol-rate resampling.
+pub(crate) struct GsmChannel {
+    mixer: FixedChannel,
+    filter: FirDecimator,
+}
+
+impl GsmChannel {
+    pub(crate) const OUTPUT_RATE_HZ: u32 = 500_000;
+    pub(crate) const HALF_WIDTH_HZ: u64 = 140_000;
+
+    pub(crate) fn new(offset_hz: f64) -> Result<Self> {
+        ensure!(
+            offset_hz.abs() + (Self::HALF_WIDTH_HZ as f64) < (f64::from(crate::SAMPLE_RATE) / 2.0),
+            "GSM channel must fit inside the sampled band"
+        );
+        Ok(Self {
+            mixer: FixedChannel {
+                word: tuning_word(offset_hz, crate::SAMPLE_RATE)?,
+                ..FixedChannel::default()
+            },
+            filter: FirDecimator::new(
+                513,
+                Self::HALF_WIDTH_HZ as f64,
+                f64::from(crate::SAMPLE_RATE),
+                (crate::SAMPLE_RATE / Self::OUTPUT_RATE_HZ) as usize,
+            ),
+        })
+    }
+
+    pub(crate) fn push(&mut self, sample: Iq16) -> Option<Iq> {
+        let mixed = self.mixer.mix_interpolated(sample);
+        self.filter.push(mixed)
+    }
+}
+
 /// Translate the central LTE synchronization subcarriers onto a 1.92 MSps grid.
 /// A 620 kHz low-pass runs on each polyphase output. Input history starts at zero.
 pub(crate) struct LteSyncChannel {

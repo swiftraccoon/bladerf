@@ -12,6 +12,7 @@ mod analysis;
 mod host;
 #[cfg(feature = "radio")]
 mod radio;
+mod verify;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,6 +33,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the locked host verification matrix across all three Rust workspaces.
+    Verify {
+        /// Additionally compile all root targets using this installed rustup toolchain.
+        #[arg(long)]
+        check_toolchain: Option<String>,
+    },
     /// Capture RX1 or RX2 IQ with actual settings in a JSON sidecar.
     #[cfg(feature = "radio")]
     Capture(radio::CaptureArgs),
@@ -95,6 +102,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Analyze(args) => analysis::run(args),
         #[cfg(feature = "radio")]
         Command::SoapyRx(args) => radio::soapy_rx(args),
+        Command::Verify { check_toolchain } => verify::run(check_toolchain.as_deref()),
         Command::Doctor => host::doctor(),
         Command::FetchImages => host::fetch_images(),
         Command::SetupFedora(args) => host::setup_fedora(args),

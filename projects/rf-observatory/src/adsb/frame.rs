@@ -26,6 +26,8 @@ pub(super) struct Frame {
     control_field: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     type_code: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callsign: Option<String>,
 }
 
 impl Frame {
@@ -44,6 +46,9 @@ impl Frame {
             address_field: [bytes[1], bytes[2], bytes[3]],
             control_field,
             type_code,
+            callsign: type_code
+                .filter(|code| (1..=4).contains(code))
+                .and_then(|_| callsign(&bytes)),
         })
     }
 
@@ -51,6 +56,25 @@ impl Frame {
     pub(super) fn bytes(&self) -> &[u8; WIRE_BYTES] {
         &self.bytes
     }
+}
+
+/// Decode the eight six-bit identification characters in wire bits 41–88.
+/// [Aircraft identification](https://mode-s.org/1090mhz/content/ads-b/2-identification.html)
+fn callsign(bytes: &[u8; WIRE_BYTES]) -> Option<String> {
+    let mut characters = String::with_capacity(8);
+    for group in bytes[5..11].as_chunks::<3>().0 {
+        let word = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for shift in [18, 12, 6, 0] {
+            let code = ((word >> shift) & 63) as u8;
+            characters.push(char::from(match code {
+                1..=26 => code + 64,
+                32 | 48..=57 => code,
+                _ => return None,
+            }));
+        }
+    }
+    let text = characters.trim_end();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn remainder(bytes: &[u8; WIRE_BYTES]) -> u32 {
@@ -95,6 +119,14 @@ mod tests {
             serde_json::to_value(frame).unwrap(),
             json!({"frame_hex": DF17, "downlink_format": 17, "address_field": "40621d", "type_code": 11})
         );
+    }
+
+    #[test]
+    fn reads_the_published_aircraft_identification_message() {
+        // Sun, The 1090 Megahertz Riddle, 2nd ed., section 4.3.
+        let frame = Frame::parse(wire("8d4840d6202cc371c32ce0576098")).unwrap();
+        assert_eq!(frame.callsign.as_deref(), Some("KLM1023"));
+        assert!(Frame::parse(wire(DF17)).unwrap().callsign.is_none());
     }
 
     #[test]

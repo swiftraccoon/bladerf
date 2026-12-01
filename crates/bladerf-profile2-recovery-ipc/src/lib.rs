@@ -43,19 +43,11 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use nix::errno::Errno;
-#[cfg(unix)]
-use nix::sys::signal::{Signal, killpg};
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-#[cfg(unix)]
-use nix::unistd::Pid;
+use bladerf_worker_process::{ChildGroup, IoWorker, JoinError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -207,7 +199,10 @@ pub fn write_frame<W: Write, T: Serialize + ?Sized>(
     if payload.bytes.is_empty() {
         return Err(FrameError::EmptyFrame);
     }
-    let length = u32::try_from(payload.bytes.len()).expect("frame bound fits u32");
+    let length = u32::try_from(payload.bytes.len()).map_err(|_| FrameError::FrameTooLarge {
+        length: payload.bytes.len(),
+        maximum: MAX_FRAME_BYTES,
+    })?;
     writer.write_all(&length.to_le_bytes())?;
     writer.write_all(&payload.bytes)?;
     writer.flush()?;
@@ -1034,11 +1029,6 @@ enum WorkerFailure {
     EndOfStream,
 }
 
-enum WorkerCompletion {
-    Completed,
-    Panicked,
-}
-
 fn recovery_worker(mut input: ChildStdin, mut output: ChildStdout, requests: Receiver<WorkerJob>) {
     while let Ok(job) = requests.recv() {
         let result = match write_frame(&mut input, &job.request) {
@@ -1075,76 +1065,6 @@ where
     command
 }
 
-fn configure_private_process_group(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-}
-
-fn missing_process(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(Errno::ESRCH as i32)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn signal_private_process_group(process_group: u32, diagnostics: &mut Vec<String>) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(process_group) = i32::try_from(process_group) else {
-            diagnostics.push("process-group identifier exceeds platform range".to_owned());
-            return false;
-        };
-        match killpg(Pid::from_raw(process_group), Signal::SIGKILL) {
-            Ok(()) | Err(Errno::ESRCH) => true,
-            Err(error) => {
-                diagnostics.push(format!("signal child process group: {error}"));
-                false
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (process_group, diagnostics);
-        true
-    }
-}
-
-fn kill_and_reap_leader(child: &mut Child, diagnostics: &mut Vec<String>) -> bool {
-    if let Err(error) = child.kill()
-        && !missing_process(&error)
-    {
-        diagnostics.push(format!("kill child directly: {error}"));
-        return false;
-    }
-    match child.wait() {
-        Ok(_) => true,
-        Err(error) => {
-            diagnostics.push(format!("reap child: {error}"));
-            false
-        }
-    }
-}
-
-fn force_reap(child: &mut Child, process_group: u32) -> Option<String> {
-    let mut diagnostics = Vec::new();
-    let _ = signal_private_process_group(process_group, &mut diagnostics);
-    kill_and_reap_leader(child, &mut diagnostics);
-    (!diagnostics.is_empty()).then(|| diagnostics.join("; "))
-}
-
 fn with_cleanup(primary: ClientError, cleanup: Option<String>) -> ClientError {
     match cleanup {
         Some(message) => ClientError::Cleanup {
@@ -1164,12 +1084,9 @@ fn with_cleanup(primary: ClientError, cleanup: Option<String>) -> ClientError {
 /// private process group so timeout, failure, explicit termination, and Drop
 /// can clean up descendants before directly reaping the leader.
 struct RecoverySession {
-    child: Option<Child>,
+    child: ChildGroup,
     requests: Option<SyncSender<WorkerJob>>,
-    worker: Option<JoinHandle<()>>,
-    worker_completion: Option<Receiver<WorkerCompletion>>,
-    process_group: u32,
-    process_group_active: bool,
+    worker: IoWorker,
     timeout: Duration,
     next_id: u64,
     state: RecoveryState,
@@ -1228,19 +1145,17 @@ impl RecoverySession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        configure_private_process_group(&mut command);
-        let mut child = command.spawn().map_err(ClientError::Spawn)?;
-        let process_group = child.id();
-        let Some(input) = child.stdin.take() else {
-            let cleanup = force_reap(&mut child, process_group);
+        let mut child = ChildGroup::spawn(&mut command).map_err(ClientError::Spawn)?;
+        let Some(input) = child.take_stdin() else {
+            let cleanup = child.terminate().err().map(|error| error.to_string());
             return Err(with_cleanup(
                 ClientError::MissingPipe { name: "stdin" },
                 cleanup,
             ));
         };
-        let Some(output) = child.stdout.take() else {
+        let Some(output) = child.take_stdout() else {
             drop(input);
-            let cleanup = force_reap(&mut child, process_group);
+            let cleanup = child.terminate().err().map(|error| error.to_string());
             return Err(with_cleanup(
                 ClientError::MissingPipe { name: "stdout" },
                 cleanup,
@@ -1248,34 +1163,20 @@ impl RecoverySession {
         };
 
         let (request_sender, request_receiver) = mpsc::sync_channel(1);
-        let (completion_sender, completion_receiver) = mpsc::sync_channel(1);
-        let worker = match thread::Builder::new()
-            .name("profile2-recovery-io".to_owned())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    recovery_worker(input, output, request_receiver);
-                }));
-                let completion = if outcome.is_ok() {
-                    WorkerCompletion::Completed
-                } else {
-                    WorkerCompletion::Panicked
-                };
-                let _ = completion_sender.try_send(completion);
-            }) {
+        let worker = match IoWorker::spawn("profile2-recovery-io", move || {
+            recovery_worker(input, output, request_receiver)
+        }) {
             Ok(worker) => worker,
             Err(error) => {
-                let cleanup = force_reap(&mut child, process_group);
+                let cleanup = child.terminate().err().map(|error| error.to_string());
                 return Err(with_cleanup(ClientError::WorkerSpawn(error), cleanup));
             }
         };
 
         Ok(Self {
-            child: Some(child),
+            child,
             requests: Some(request_sender),
-            worker: Some(worker),
-            worker_completion: Some(completion_receiver),
-            process_group,
-            process_group_active: true,
+            worker,
             timeout: transaction_timeout,
             next_id: 1,
             state: RecoveryState::Ready,
@@ -1362,16 +1263,21 @@ impl RecoverySession {
         }
 
         self.terminal = true;
-        let status = match self.wait_for_shutdown_leader(request_id, deadline) {
+        let status = match self.child.wait_until(deadline) {
             Ok(status) => status,
-            Err(error) => return self.fail(error),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return self.fail(ClientError::Timeout {
+                    request_id,
+                    timeout: self.timeout,
+                });
+            }
+            Err(error) => return self.fail(ClientError::Wait(error)),
         };
-        self.child.take();
         if !status.success() {
             return self.fail(ClientError::ChildExit { status });
         }
         self.requests.take();
-        if let Err(error) = self.finish_worker(request_id) {
+        if let Err(error) = self.finish_worker() {
             return self.fail(error);
         }
         Ok(())
@@ -1455,137 +1361,15 @@ impl RecoverySession {
         Ok(state)
     }
 
-    fn finish_worker(&mut self, request_id: u64) -> Result<(), ClientError> {
-        match (self.worker.is_some(), self.worker_completion.is_some()) {
-            (false, false) => Ok(()),
-            (true, true) => {
-                let completion = self
-                    .worker_completion
-                    .as_ref()
-                    .expect("worker completion presence checked")
-                    .recv_timeout(WORKER_COMPLETION_TIMEOUT);
-                match completion {
-                    Ok(WorkerCompletion::Completed) => {
-                        self.worker_completion.take();
-                        self.worker
-                            .take()
-                            .expect("worker presence checked")
-                            .join()
-                            .map_err(|_| ClientError::WorkerPanicked)
-                    }
-                    Ok(WorkerCompletion::Panicked) => {
-                        self.worker_completion.take();
-                        let _ = self.worker.take().expect("worker presence checked").join();
-                        Err(ClientError::WorkerPanicked)
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        Err(ClientError::WorkerCompletionTimeout {
-                            timeout: WORKER_COMPLETION_TIMEOUT,
-                        })
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        self.worker_completion.take();
-                        let _ = self.worker.take().expect("worker presence checked").join();
-                        Err(ClientError::WorkerStopped { request_id })
-                    }
-                }
-            }
-            _ => Err(ClientError::WorkerStopped { request_id }),
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-    fn wait_for_shutdown_leader(
-        &mut self,
-        request_id: u64,
-        deadline: Instant,
-    ) -> Result<ExitStatus, ClientError> {
-        let child = self.child.as_mut().ok_or(ClientError::Terminal)?;
-        let process = i32::try_from(child.id()).map_err(|_| ClientError::Protocol {
-            request_id,
-            message: "child process identifier exceeds platform range".to_owned(),
-        })?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            let observation = waitid(
-                Id::Pid(Pid::from_raw(process)),
-                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-            )
-            .map_err(|error| ClientError::Wait(io::Error::from_raw_os_error(error as i32)))?;
-            let observed = Instant::now();
-            if observed >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            match observation {
-                WaitStatus::StillAlive => {
-                    thread::sleep((deadline - observed).min(Duration::from_millis(2)));
-                }
-                WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
-                    let mut diagnostics = Vec::new();
-                    if self.process_group_active
-                        && signal_private_process_group(self.process_group, &mut diagnostics)
-                    {
-                        self.process_group_active = false;
-                    }
-                    if !diagnostics.is_empty() {
-                        return Err(ClientError::Wait(io::Error::other(diagnostics.join("; "))));
-                    }
-                    return child.wait().map_err(ClientError::Wait);
-                }
-                other => {
-                    return Err(ClientError::Protocol {
-                        request_id,
-                        message: format!("unexpected wait status {other:?}"),
-                    });
-                }
-            }
-        }
-    }
-
-    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-    fn wait_for_shutdown_leader(
-        &mut self,
-        request_id: u64,
-        deadline: Instant,
-    ) -> Result<ExitStatus, ClientError> {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            let status = self
-                .child
-                .as_mut()
-                .ok_or(ClientError::Terminal)?
-                .try_wait()
-                .map_err(ClientError::Wait)?;
-            if status.is_some() {
-                // The leader is reaped. Its group ID may now be reused.
-                self.process_group_active = false;
-                self.child.take();
-            }
-            let observed = Instant::now();
-            if observed >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            if let Some(status) = status {
-                return Ok(status);
-            }
-            thread::sleep((deadline - observed).min(Duration::from_millis(2)));
-        }
+    fn finish_worker(&mut self) -> Result<(), ClientError> {
+        self.worker
+            .finish(WORKER_COMPLETION_TIMEOUT)
+            .map_err(|error| match error {
+                JoinError::TimedOut => ClientError::WorkerCompletionTimeout {
+                    timeout: WORKER_COMPLETION_TIMEOUT,
+                },
+                JoinError::Panicked => ClientError::WorkerPanicked,
+            })
     }
 
     fn fail<T>(&mut self, primary: ClientError) -> Result<T, ClientError> {
@@ -1603,22 +1387,10 @@ impl RecoverySession {
         self.terminal = true;
         self.requests.take();
         let mut diagnostics = Vec::new();
-        if self.process_group_active {
-            if self.child.is_none() {
-                diagnostics.push("process-group cleanup has no leader handle".to_owned());
-            } else if signal_private_process_group(self.process_group, &mut diagnostics) {
-                self.process_group_active = false;
-            }
+        if let Err(error) = self.child.terminate() {
+            diagnostics.push(error.to_string());
         }
-        // Keep the leader unreaped while group signaling is unconfirmed. Its PID
-        // anchors the group identifier so a retry cannot target a reused ID.
-        if !self.process_group_active
-            && let Some(child) = self.child.as_mut()
-            && kill_and_reap_leader(child, &mut diagnostics)
-        {
-            self.child.take();
-        }
-        if let Err(error) = self.finish_worker(self.next_id) {
+        if let Err(error) = self.finish_worker() {
             diagnostics.push(error.to_string());
         }
         (!diagnostics.is_empty()).then(|| diagnostics.join("; "))
@@ -1627,11 +1399,7 @@ impl RecoverySession {
 
 impl Drop for RecoverySession {
     fn drop(&mut self) {
-        if self.process_group_active
-            || self.child.is_some()
-            || self.worker.is_some()
-            || self.worker_completion.is_some()
-        {
+        if !self.child.is_reaped() || !self.worker.is_joined() {
             let _ = self.abort_and_reap();
         }
     }
@@ -2125,44 +1893,63 @@ where
     F: FnOnce() -> Result<B, E>,
     E: Into<Box<dyn Error + Send + Sync>>,
 {
-    let mut backend_factory = Some(backend_factory);
-    let mut backend = None;
-    let mut state = None;
-    let mut expected_id = 1_u64;
-    let mut handled = 0_usize;
-
+    let id = 1;
+    let operation = read_operation(input, output, id)?;
+    let RequestOperation::Hello {
+        mode: requested_mode,
+    } = operation
+    else {
+        return Err(terminal_server_error(
+            output,
+            id,
+            ErrorCode::InvalidState,
+            "hello must be the first recovery operation".to_owned(),
+        ));
+    };
+    if requested_mode != mode {
+        return Err(terminal_server_error(
+            output,
+            id,
+            ErrorCode::Protocol,
+            format!("hello requested {requested_mode:?}, but child is {mode:?}"),
+        ));
+    }
+    let mut active = match backend_factory() {
+        Ok(created) => created,
+        Err(error) => {
+            let (diagnostic, source) = match error.into().downcast::<BackendInputError>() {
+                Ok(input) => (input.diagnostic, input.source),
+                Err(source) => ("open recovery backend", source),
+            };
+            return Err(backend_server_error(output, id, diagnostic, source));
+        }
+    };
+    if let Err(error) = validate_bundle(active.bundle()) {
+        return Err(backend_server_error(
+            output,
+            id,
+            "qualified recovery bundle is invalid",
+            error,
+        ));
+    }
+    let bundle = active.bundle().clone();
+    write_server_response(
+        output,
+        &Response::new(
+            id,
+            ResponseKind::Hello {
+                mode,
+                state: RecoveryState::Ready,
+                bundle,
+            },
+        ),
+    )?;
+    let mut state = RecoveryState::Ready;
+    let mut expected_id = 2;
     loop {
-        let request = match read_frame::<_, Request>(&mut *input) {
-            Ok(Some(request)) => request,
-            Ok(None) => return Err(ServerError::UnexpectedEof),
-            Err(error) => return Err(ServerError::Frame(error)),
-        };
-        let (family, version, id, operation) = request.into_parts();
-        if family != PROTOCOL_FAMILY {
-            return Err(terminal_server_error(
-                output,
-                id,
-                ErrorCode::Protocol,
-                format!("request family {family:?} differs from {PROTOCOL_FAMILY:?}"),
-            ));
-        }
-        if version != PROTOCOL_VERSION {
-            return Err(terminal_server_error(
-                output,
-                id,
-                ErrorCode::Protocol,
-                format!("protocol version {version} differs from {PROTOCOL_VERSION}"),
-            ));
-        }
-        if id != expected_id {
-            return Err(terminal_server_error(
-                output,
-                id,
-                ErrorCode::Protocol,
-                format!("request id {id} is not the expected id {expected_id}"),
-            ));
-        }
-        if handled == mode.max_session_requests() {
+        let id = expected_id;
+        let operation = read_operation(input, output, id)?;
+        if id > MAX_SESSION_REQUESTS as u64 {
             return Err(terminal_server_error(
                 output,
                 id,
@@ -2170,82 +1957,7 @@ where
                 format!("recovery request limit {MAX_SESSION_REQUESTS} reached"),
             ));
         }
-
-        if state.is_none() {
-            let RequestOperation::Hello {
-                mode: requested_mode,
-            } = operation
-            else {
-                return Err(terminal_server_error(
-                    output,
-                    id,
-                    ErrorCode::InvalidState,
-                    "hello must be the first recovery operation".to_owned(),
-                ));
-            };
-            if requested_mode != mode {
-                return Err(terminal_server_error(
-                    output,
-                    id,
-                    ErrorCode::Protocol,
-                    format!("hello requested {requested_mode:?}, but child is {mode:?}"),
-                ));
-            }
-            let Some(factory) = backend_factory.take() else {
-                return Err(terminal_server_error(
-                    output,
-                    id,
-                    ErrorCode::InvalidState,
-                    "recovery backend factory was already consumed".to_owned(),
-                ));
-            };
-            let created = match factory() {
-                Ok(created) => created,
-                Err(error) => {
-                    let (diagnostic, source) = match error.into().downcast::<BackendInputError>() {
-                        Ok(input) => (input.diagnostic, input.source),
-                        Err(source) => ("open recovery backend", source),
-                    };
-                    return Err(backend_server_error(output, id, diagnostic, source));
-                }
-            };
-            if let Err(error) = validate_bundle(created.bundle()) {
-                return Err(backend_server_error(
-                    output,
-                    id,
-                    "qualified recovery bundle is invalid",
-                    error,
-                ));
-            }
-            let bundle = created.bundle().clone();
-            backend = Some(created);
-            state = Some(RecoveryState::Ready);
-            write_server_response(
-                output,
-                &Response::new(
-                    id,
-                    ResponseKind::Hello {
-                        mode,
-                        state: RecoveryState::Ready,
-                        bundle,
-                    },
-                ),
-            )?;
-            handled += 1;
-            expected_id += 1;
-            continue;
-        }
-
-        let current = state.expect("state is present after a successful hello");
-        let Some(active) = backend.as_mut() else {
-            return Err(terminal_server_error(
-                output,
-                id,
-                ErrorCode::Backend,
-                "recovery backend is unavailable after hello".to_owned(),
-            ));
-        };
-        let (next, shutdown) = match (current, operation) {
+        let (next, shutdown) = match (state, operation) {
             (_, RequestOperation::Hello { .. }) => {
                 return Err(terminal_server_error(
                     output,
@@ -2294,13 +2006,50 @@ where
             output,
             &Response::new(id, ResponseKind::State { state: next }),
         )?;
-        state = Some(next);
-        handled += 1;
+        state = next;
         expected_id += 1;
         if shutdown {
             return Ok(());
         }
     }
+}
+
+fn read_operation(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    expected_id: u64,
+) -> Result<RequestOperation, ServerError> {
+    let request = match read_frame::<_, Request>(&mut *input) {
+        Ok(Some(request)) => request,
+        Ok(None) => return Err(ServerError::UnexpectedEof),
+        Err(error) => return Err(ServerError::Frame(error)),
+    };
+    let (family, version, id, operation) = request.into_parts();
+    if family != PROTOCOL_FAMILY {
+        return Err(terminal_server_error(
+            output,
+            id,
+            ErrorCode::Protocol,
+            format!("request family {family:?} differs from {PROTOCOL_FAMILY:?}"),
+        ));
+    }
+    if version != PROTOCOL_VERSION {
+        return Err(terminal_server_error(
+            output,
+            id,
+            ErrorCode::Protocol,
+            format!("protocol version {version} differs from {PROTOCOL_VERSION}"),
+        ));
+    }
+    if id != expected_id {
+        return Err(terminal_server_error(
+            output,
+            id,
+            ErrorCode::Protocol,
+            format!("request id {id} is not the expected id {expected_id}"),
+        ));
+    }
+    Ok(operation)
 }
 
 #[cfg(test)]
@@ -2310,9 +2059,11 @@ mod tests {
     use std::io::Cursor;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
+    #[cfg(unix)]
+    use std::thread;
 
     #[cfg(unix)]
-    use nix::sys::signal::kill;
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
 
     use super::*;
 
@@ -2399,20 +2150,15 @@ mod tests {
 
     #[test]
     fn termination_retries_unconfirmed_worker_cleanup() {
-        let (done, completion) = mpsc::sync_channel(1);
         let (release, blocked) = mpsc::sync_channel(1);
-        let worker = thread::spawn(move || {
-            if blocked.recv().is_ok() {
-                let _ = done.send(WorkerCompletion::Completed);
-            }
-        });
+        let worker = IoWorker::spawn("blocked-pipe", move || {
+            let _ = blocked.recv();
+        })
+        .unwrap();
         let mut client = RecoverySession {
-            child: None,
+            child: ChildGroup::default(),
             requests: None,
-            worker: Some(worker),
-            worker_completion: Some(completion),
-            process_group: 0,
-            process_group_active: false,
+            worker,
             timeout: Duration::from_secs(1),
             next_id: 1,
             state: RecoveryState::Ready,
@@ -2425,14 +2171,12 @@ mod tests {
                 Err(ClientError::Termination { .. })
             ));
             assert!(client.terminal);
-            assert!(client.worker.is_some());
-            assert!(client.worker_completion.is_some());
+            assert!(!client.worker.is_joined());
         }
 
         release.send(()).unwrap();
         client.terminate().unwrap();
-        assert!(client.worker.is_none());
-        assert!(client.worker_completion.is_none());
+        assert!(client.worker.is_joined());
         client.terminate().unwrap();
     }
 

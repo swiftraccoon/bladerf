@@ -86,6 +86,45 @@ pub(super) struct Detection {
     pub(super) events: Vec<Event>,
 }
 
+/// Candidate totals before clip selection. A single emission may produce multiple components.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct SurveyCandidates {
+    components: u64,
+    components_omitted_at_limit: u64,
+    narrow_candidates: u64,
+    narrow_candidates_omitted_at_limit: u64,
+}
+
+impl SurveyCandidates {
+    pub(super) fn include(&mut self, survey: &Detection) -> Result<()> {
+        let (narrow, omitted) = survey.narrow_search.as_ref().map_or((0, 0), |search| {
+            (
+                search.candidate_count,
+                search
+                    .candidate_count
+                    .saturating_sub(search.candidate_limit),
+            )
+        });
+        self.components = self
+            .components
+            .checked_add(survey.component_count)
+            .context("survey component count overflow")?;
+        self.components_omitted_at_limit = self
+            .components_omitted_at_limit
+            .checked_add(survey.omitted_component_count)
+            .context("omitted component count overflow")?;
+        self.narrow_candidates = self
+            .narrow_candidates
+            .checked_add(narrow)
+            .context("narrow candidate count overflow")?;
+        self.narrow_candidates_omitted_at_limit = self
+            .narrow_candidates_omitted_at_limit
+            .checked_add(omitted)
+            .context("omitted narrow candidate count overflow")?;
+        Ok(())
+    }
+}
+
 impl Detection {
     /// Consume the survey ranges using the optional sorted union of validated
     /// Wi-Fi frame spans on the stream sample grid.
@@ -671,9 +710,34 @@ mod tests {
                 .unwrap()
                 .verify(CENTER, &digest, "survey".to_owned())
         };
-        let detection = verify(report.clone()).unwrap();
+        let mut detection = verify(report.clone()).unwrap();
         assert_eq!(detection.hit_tile_count, 2);
-        assert_eq!(detection.narrow_search.unwrap().candidates.len(), 1);
+        assert_eq!(
+            detection.narrow_search.as_ref().unwrap().candidates.len(),
+            1
+        );
+
+        // The segment worker releases both event vectors before the prefix checkpoint.
+        detection.events.clear();
+        let search = detection.narrow_search.as_mut().unwrap();
+        search.candidates.clear();
+        search.candidate_count = NARROW_CANDIDATE_LIMIT + 3;
+        detection.omitted_component_count = 1;
+        detection.component_count = 2;
+        let mut retired = SurveyCandidates::default();
+        retired.include(&detection).unwrap();
+        let mut epoch = retired;
+        epoch.include(&detection).unwrap();
+        assert_eq!(retired.components_omitted_at_limit, 1);
+        assert_eq!(
+            epoch,
+            SurveyCandidates {
+                components: 4,
+                components_omitted_at_limit: 2,
+                narrow_candidates: 2 * (NARROW_CANDIDATE_LIMIT + 3),
+                narrow_candidates_omitted_at_limit: 6
+            }
+        );
 
         let mut duplicate = report.clone();
         duplicate["narrow_search"]["candidate_count"] = json!(2);

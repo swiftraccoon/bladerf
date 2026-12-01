@@ -292,6 +292,39 @@ mod tests {
     }
 
     #[test]
+    fn series_rejects_different_requested_bands_even_when_centers_and_durations_match() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        write_series(root, [[1, 2], [1, 2]])?;
+        let manifest_path = root.join(SERIES_RECEIPT_NAME);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        for (index, pass) in manifest["passes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let path = root
+                .join(pass["directory"].as_str().unwrap())
+                .join(SWEEP_RECEIPT_NAME);
+            let mut sweep: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            let lower = 2_413_000_000u64 + index as u64;
+            sweep["requested_bands"] = json!([{"lower_hz": lower, "upper_hz": lower + 1000}]);
+            let body = serde_json::to_vec(&sweep)?;
+            pass["sweep_sha256"] = json!(format!("{:x}", Sha256::digest(&body)));
+            fs::write(path, body)?;
+        }
+        fs::write(manifest_path, serde_json::to_vec(&manifest)?)?;
+        let error = Batch::open(root, true).err().unwrap();
+        assert!(
+            error.to_string().contains("acquisition differs"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn series_rejects_a_pass_directory_redirect() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();

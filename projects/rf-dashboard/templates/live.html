@@ -1,0 +1,35 @@
+<div id="live" hx-history="false" {% if !paused && editor.is_none() %}hx-get="/live?signal={{ filter_field }}&amp;page={{ current }}" hx-trigger="every 2s"{% endif %} hx-swap="outerHTML settle:0ms">
+  <section class="heading" aria-labelledby="monitor-title">
+    <div>
+      <div class="status-line">
+        <span class="state state-{{ state|lower }}"><i aria-hidden="true"></i>{{ state }}</span>
+        {% if editor.is_none() %}<a class="refresh" id="refresh" href="/?signal={{ filter_field }}&amp;page={{ current }}&amp;pause={{ paused }}">Refresh</a>{% endif %}
+        {% if editor.is_some() %}<span>Editing packet filters</span>{% else if paused %}<span>Packet updates paused</span>{% else %}<strong class="stale" role="status">Updates delayed</strong>{% endif %}
+      </div>
+      <h1 id="monitor-title">Live monitor</h1>
+      <p class="description">{{ description }}</p>
+    </div>
+    {% if running || stopping %}
+      <div class="actions">
+        <a href="#settings">Scan targets</a>
+        <form action="/stop" method="post">
+          <button class="action stop" id="stop" type="submit"{% if stopping %} disabled{% endif %}>
+            <i aria-hidden="true"></i>{% if stopping %}Stopping…{% else %}Stop monitoring{% endif %}
+          </button>
+        </form>
+      </div>
+    {% endif %}
+  </section>
+  <noscript><p class="notice">Use Refresh to load the latest packets. Automatic updates require JavaScript.</p></noscript>
+  {% if let Some(message) = error %}
+    <div class="notice error" role="alert"><strong>Monitor message</strong><span>{{ message }}</span></div>
+  {% endif %}
+  {% if !running && !stopping %}<section id="settings" aria-label="Scan settings">{% include "controls.html" %}</section>{% endif %}
+  <div id="receiver-panel" hx-preserve>{{ receiver|safe }}</div>
+  {% include "frames.html" %}
+  <dl class="metrics">
+    <div><dt>Validated observations</dt><dd>{{ validated }}</dd></div>
+    <div><dt>Session time</dt><dd class="duration">{{ elapsed }}</dd></div>
+  </dl>
+  {% if running || stopping %}<section id="settings" aria-label="Scan settings">{% include "controls.html" %}</section>{% endif %}
+</div>

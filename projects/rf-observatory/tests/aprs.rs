@@ -65,7 +65,9 @@ fn replay(root: &Path, output: &str, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-aprs",
+            "identify",
+            "iq",
+            "aprs",
             "packet.sc16q11",
             "--center-hz",
             "144570000",
@@ -209,11 +211,13 @@ fn write_sweep(
     (sweep_sha256, sidecar_sha256)
 }
 
-fn replay_sweep(root: &Path, input: &str, output: &str, extra: &[&str]) -> Output {
+fn replay_sweep(root: &Path, scope: &str, input: &str, output: &str, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-aprs-sweep",
+            "identify",
+            scope,
+            "aprs",
             input,
             "--channel-hz",
             &CHANNEL_HZ.to_string(),
@@ -273,7 +277,7 @@ fn sweep_replay_binds_exact_targeted_capture_and_series_passes() {
     let one = read_report(
         root,
         "single.json",
-        replay_sweep(root, "series/pass-0001", "single.json", &[]),
+        replay_sweep(root, "sweep", "series/pass-0001", "single.json", &[]),
     );
     assert_eq!(one["schema_version"], 1);
     assert_eq!(one["operation"], "identify_aprs_in_saved_sweeps");
@@ -302,7 +306,9 @@ fn sweep_replay_binds_exact_targeted_capture_and_series_passes() {
     let output = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "replay-sweep",
+            "identify",
+            "sweep",
+            "combined",
             "series/pass-0001",
             "--aprs-channel-hz",
             &(CHANNEL_HZ + 200_000).to_string(),
@@ -330,7 +336,7 @@ fn sweep_replay_binds_exact_targeted_capture_and_series_passes() {
     let all = read_report(
         root,
         "all.json",
-        replay_sweep(root, "series", "all.json", &["--series"]),
+        replay_sweep(root, "series", "series", "all.json", &[]),
     );
     assert_eq!(all["capture_kind"], "series");
     assert_eq!(all["source_capture_sha256"], series_sha256);
@@ -354,6 +360,7 @@ fn sweep_replay_binds_exact_targeted_capture_and_series_passes() {
         "short.json",
         replay_sweep(
             root,
+            "sweep",
             "series/pass-0001",
             "short.json",
             &["--max-samples-per-dwell", "2799999"],
@@ -367,8 +374,9 @@ fn sweep_replay_binds_exact_targeted_capture_and_series_passes() {
     let budget = replay_sweep(
         root,
         "series",
+        "series",
         "budget.json",
-        &["--series", "--max-total-samples", &samples.to_string()],
+        &["--max-total-samples", &samples.to_string()],
     );
     assert!(!budget.status.success());
     assert!(String::from_utf8_lossy(&budget.stderr).contains("--max-total-samples"));
@@ -376,7 +384,7 @@ fn sweep_replay_binds_exact_targeted_capture_and_series_passes() {
 
     series["passes"][1]["sweep_sha256"] = first_sweep.into();
     write_receipt(&series_path, &series);
-    let invalid = replay_sweep(root, "series", "bad-digest.json", &["--series"]);
+    let invalid = replay_sweep(root, "series", "series", "bad-digest.json", &[]);
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("sweep receipt SHA-256 differs"));
     assert!(!root.join("bad-digest.json").exists());

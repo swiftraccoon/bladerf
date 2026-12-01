@@ -11,11 +11,9 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use crate::dsp::{AdsbChannel, Iq16};
-use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
+use crate::identify::{DEFAULT_RETAINED_FRAMES, MAX_RETAINED_FRAMES};
 use crate::spectrum::CENTER_GUARD_HZ;
-use crate::{
-    MAX_CENTER_HZ, MAX_SAMPLES, MIN_CENTER_HZ, SAMPLE_RATE, file_pin, private_output, receiver,
-};
+use crate::{MAX_SAMPLES, SAMPLE_RATE, file_pin, private_output, receiver};
 
 /// Nominal UAT carrier in hertz.
 pub(crate) const CHANNEL_HZ: u64 = 978_000_000;
@@ -25,10 +23,6 @@ pub(crate) const CHANNEL_HALF_WIDTH_HZ: u64 = AdsbChannel::HALF_WIDTH_HZ;
 pub(crate) const MIN_SWEEP_SAMPLES: u64 = sweep_samples(demod::MIN_FRAME_SAMPLES);
 /// Planned 20 MSps prefix with room for a nominal long frame.
 pub(crate) const PLANNED_FRAME_SAMPLES: u64 = sweep_samples(demod::MAX_FRAME_SAMPLES);
-/// Default maximum retained frame records.
-pub(crate) const DEFAULT_RETAINED_FRAMES: usize = 256;
-/// Maximum number of retained frame records.
-pub(crate) const MAX_RETAINED_FRAMES: usize = 4_096;
 const IQ_BYTES: u64 = 4;
 const DUPLICATE_WINDOW_SAMPLES: u64 = 4;
 const _: () = assert!(AdsbChannel::OUTPUT_RATE_HZ == demod::SAMPLE_RATE_HZ);
@@ -108,11 +102,9 @@ pub(crate) struct Channel {
 impl Channel {
     /// Check receiver bandwidth and, for a sweep, the DC guard.
     pub(crate) fn is_covered(self) -> bool {
-        let readbacks = (MIN_CENTER_HZ - ACQUISITION_CENTER_TOLERANCE_HZ)
-            ..=(MAX_CENTER_HZ + ACQUISITION_CENTER_TOLERANCE_HZ);
         let offset = self.center_hz.abs_diff(CHANNEL_HZ);
         let half_span = u64::from(self.sample_rate_hz) * 2 / 5;
-        readbacks.contains(&self.center_hz)
+        receiver::valid_center_readback(self.center_hz)
             && [AdsbChannel::OUTPUT_RATE_HZ, SAMPLE_RATE].contains(&self.sample_rate_hz)
             && offset + CHANNEL_HALF_WIDTH_HZ <= half_span
             && (self.sample_rate_hz != SAMPLE_RATE

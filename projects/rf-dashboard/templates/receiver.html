@@ -1,0 +1,12 @@
+<section id="receiver-status" class="receiver" aria-label="Receiver activity" hx-get="/receiver" hx-trigger="every {% if active %}250ms{% else %}2s{% endif %}" hx-swap="outerHTML settle:0ms">
+  <div class="receiver-line"><div><span class="eyebrow">Receiver activity · RX1</span><h2>{{ stage }}</h2></div>
+    {% if let Some(number) = visit %}<span class="visit">Visit {{ number }}</span>{% endif %}
+  </div>
+  <p>{{ detail }}</p>
+  {% if processing > 0 %}<p>Processing {{ processing }} captured visit{% if processing != 1 %}s{% endif %} in the background.</p>{% endif %}
+  {% if !steps.is_empty() %}
+    <ol class="tune-track" aria-label="Tuning visits in capture order">{% for step in steps %}
+      <li class="tune-{{ step.state }}"><span class="track-line"><i></i></span><span>{{ step.frequency }}</span><b>{{ step.targets }}</b><small>{{ step.state }}{% if let Some(ms) = step.dwell_ms %} · {{ ms }} ms{% endif %}</small></li>
+    {% endfor %}</ol>
+  {% endif %}
+</section>

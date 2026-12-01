@@ -52,11 +52,11 @@ impl<'a> Plan<'a> {
     /// Rejects invalid raster endpoints or work beyond the dwell or total caps.
     pub(super) fn build(
         passes: &[PassRef<'a>],
-        lower_hz: u64,
-        upper_hz: u64,
+        range: crate::signal_profile::LteRange,
         max_samples_per_dwell: u64,
         max_total_channelized_samples: u64,
     ) -> Result<Self> {
+        let (lower_hz, upper_hz) = (range.lower_hz, range.upper_hz);
         validate_endpoints(lower_hz, upper_hz)?;
         let mut coverage = vec![Coverage::Uncovered; raster_index(lower_hz, upper_hz) + 1];
         let mut dwells = Vec::new();
@@ -66,8 +66,7 @@ impl<'a> Plan<'a> {
         for (index, pass) in passes.iter().enumerate() {
             let pass_index = index + 1;
             for tune in &pass.sweep.tunes {
-                let Some((first_hz, last_hz)) =
-                    covered_centers(tune.observed_center_hz, lower_hz, upper_hz)
+                let Some((first_hz, last_hz)) = covered_centers(tune.observed_center_hz, range)
                 else {
                     continue;
                 };
@@ -221,7 +220,17 @@ mod tests {
         ];
         let selected = MIN_SWEEP_SAMPLES + 23;
         let work = 140 * channelized_count(selected) as u64;
-        let plan = Plan::build(&passes, 892_900_000, 915_100_000, selected, work).unwrap();
+        let plan = Plan::build(
+            &passes,
+            crate::signal_profile::LteRange {
+                lower_hz: 892_900_000,
+                upper_hz: 915_100_000,
+                full_bandwidth: false,
+            },
+            selected,
+            work,
+        )
+        .unwrap();
         assert_eq!(
             plan.uncovered_ranges,
             [
@@ -260,9 +269,18 @@ mod tests {
         assert_eq!(plan.carrier_attempts, 140);
         assert_eq!(plan.planned_channelized_samples, work);
 
-        let total = Plan::build(&passes, 892_900_000, 915_100_000, selected, work - 1)
-            .err()
-            .unwrap();
+        let total = Plan::build(
+            &passes,
+            crate::signal_profile::LteRange {
+                lower_hz: 892_900_000,
+                upper_hz: 915_100_000,
+                full_bandwidth: false,
+            },
+            selected,
+            work - 1,
+        )
+        .err()
+        .unwrap();
         assert!(
             total
                 .to_string()
@@ -270,8 +288,11 @@ mod tests {
         );
         let dwell = Plan::build(
             &passes,
-            892_900_000,
-            915_100_000,
+            crate::signal_profile::LteRange {
+                lower_hz: 892_900_000,
+                upper_hz: 915_100_000,
+                full_bandwidth: false,
+            },
             ready.tunes[0].samples,
             u64::MAX,
         )
@@ -282,7 +303,17 @@ mod tests {
 
     #[test]
     fn preserves_singleton_uncovered_range_and_rejects_off_grid_endpoints() {
-        let plan = Plan::build(&[], 915_000_000, 915_000_000, 1, 1).unwrap();
+        let plan = Plan::build(
+            &[],
+            crate::signal_profile::LteRange {
+                lower_hz: 915_000_000,
+                upper_hz: 915_000_000,
+                full_bandwidth: false,
+            },
+            1,
+            1,
+        )
+        .unwrap();
         assert_eq!(
             plan.uncovered_ranges,
             [FrequencyRange {
@@ -291,6 +322,18 @@ mod tests {
             }]
         );
         assert!(plan.short_only_ranges.is_empty());
-        assert!(Plan::build(&[], 915_000_001, 915_100_000, 1, 1).is_err());
+        assert!(
+            Plan::build(
+                &[],
+                crate::signal_profile::LteRange {
+                    lower_hz: 915_000_001,
+                    upper_hz: 915_100_000,
+                    full_bandwidth: false
+                },
+                1,
+                1
+            )
+            .is_err()
+        );
     }
 }

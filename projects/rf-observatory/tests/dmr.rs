@@ -128,7 +128,9 @@ fn saved_iq_decodes_a_frequency_offset_and_inverted_voice_header() {
     let result = execute(
         root,
         &[
-            "identify-dmr",
+            "identify",
+            "iq",
+            "dmr",
             "voice.sc16q11",
             "--center-hz",
             &channel,
@@ -193,7 +195,9 @@ fn saved_dmr_preview_charges_channels_and_skips_short_or_uncovered_attempts() {
         execute(
             root,
             &[
-                "replay-sweep",
+                "identify",
+                "sweep",
+                "combined",
                 ".",
                 "--signal-profile",
                 PROFILE_NAME,

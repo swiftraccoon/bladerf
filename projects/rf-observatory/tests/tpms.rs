@@ -117,7 +117,9 @@ fn replay(root: &Path, channel_hz: u64, output: &str, extra: &[&str]) -> Value {
     let channel_hz = channel_hz.to_string();
     let rate = SAMPLE_RATE_HZ.to_string();
     let mut args = vec![
-        "identify-tpms",
+        "identify",
+        "iq",
+        "tpms",
         IQ_FILE,
         "--center-hz",
         &center_hz,
@@ -193,7 +195,9 @@ fn check_sweep_replay(root: &Path, scalar: &Value, samples: usize) {
         run(
             root,
             &[
-                "identify-tpms-sweep",
+                "identify",
+                "sweep",
+                "tpms",
                 ".",
                 "--channel-hz",
                 &channel_hz,
@@ -217,7 +221,9 @@ fn check_sweep_replay(root: &Path, scalar: &Value, samples: usize) {
         run(
             root,
             &[
-                "replay-sweep",
+                "identify",
+                "sweep",
+                "combined",
                 ".",
                 "--tpms-channel-hz",
                 &channel_hz,

@@ -23,10 +23,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
+use time::{UtcDateTime, macros::format_description};
 
 #[derive(Debug, Parser)]
 #[command(about = "Passive Bluetooth monitoring and independent BLE packet validation")]
@@ -98,11 +98,24 @@ enum Engine {
 }
 
 impl Engine {
-    fn source(self) -> &'static str {
-        match self {
+    fn source(self, root: &Path) -> Result<PathBuf> {
+        let checkout = match self {
             Self::Ice9 => "repos/ice9-bluetooth-sniffer",
-            Self::BlueDragon => "repos/blue-dragon",
-        }
+            Self::BlueDragon => {
+                let prepared = root.join("build/blue-dragon/source");
+                match fs::symlink_metadata(&prepared) {
+                    Ok(_) => {
+                        return prepared
+                            .canonicalize()
+                            .context("resolve prepared Blue Dragon source");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("inspect prepared Blue Dragon source"),
+                }
+                "repos/blue-dragon"
+            }
+        };
+        Ok(root.join(checkout))
     }
 
     fn binary(self) -> &'static str {
@@ -118,6 +131,32 @@ impl Engine {
             Self::BlueDragon => "patches/blue-dragon-bladerf-rx-setup.patch",
         }
     }
+}
+
+/// A prepared source archive can sit inside the parent workspace's Git tree.
+/// Stop Git's discovery at the source parent to check paths relative to the decoder.
+fn patch_applied(source: &Path, patch: &Path, include: Option<&str>) -> Result<bool> {
+    let mut command = Command::new("git");
+    command
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            source.parent().context("decoder source has no parent")?,
+        )
+        .arg("-C")
+        .arg(source)
+        .args(["apply", "--reverse", "--check"]);
+    if let Some(file) = include {
+        command.arg(format!("--include={file}"));
+    }
+    Ok(command
+        .arg(patch)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .with_context(|| format!("check {} in {}", patch.display(), source.display()))?
+        .success())
 }
 
 #[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
@@ -252,22 +291,14 @@ fn decoder(root: &Path, selected: Option<&Path>, engine: Engine) -> Result<PathB
             binary.display()
         )
     })?;
-    let status = Command::new("git")
-        .env("GIT_CEILING_DIRECTORIES", root.join("repos"))
-        .arg("-C")
-        .arg(root.join(engine.source()))
-        .args(["apply", "--reverse", "--check"])
-        .arg(root.join(engine.patch()))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("check required decoder patch")?;
+    let source = engine.source(root)?;
     ensure!(
-        status.success(),
-        "required decoder receive-setup patch is missing; follow the project build instructions"
+        patch_applied(&source, &root.join(engine.patch()), None)?,
+        "required decoder receive-setup patch is missing from {}; follow the project build instructions",
+        source.display()
     );
     if matches!(engine, Engine::BlueDragon) {
-        replay::check_patch(root)?;
+        replay::check_patch(root, &source)?;
     }
     Ok(binary)
 }
@@ -297,9 +328,13 @@ fn json_file(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn output_path(explicit: Option<&Path>, base: &str) -> PathBuf {
-    explicit.map(Path::to_path_buf).unwrap_or_else(|| {
-        Path::new(base).join(Utc::now().format("%Y%m%dT%H%M%S%.6fZ").to_string())
+fn output_path(explicit: Option<&Path>, base: &str) -> Result<PathBuf> {
+    Ok(match explicit {
+        Some(path) => path.to_owned(),
+        None => Path::new(base).join(UtcDateTime::now().format(format_description!(
+            version = 2,
+            "[year][month][day]T[hour][minute][second].[subsecond digits:6]Z"
+        ))?),
     })
 }
 
@@ -513,7 +548,7 @@ impl Drop for DecoderChild {
 }
 
 fn capture(root: &Path, executable: &Path, args: &Capture, interrupted: &AtomicBool) -> Result<()> {
-    let output = root.join(output_path(args.output.as_deref(), "captures/bluetooth"));
+    let output = root.join(output_path(args.output.as_deref(), "captures/bluetooth")?);
     new_directory(&output)?;
     let output = output.canonicalize()?;
     let candidates = output.join("candidates.pcap");
@@ -706,7 +741,7 @@ fn run(cli: Cli) -> Result<()> {
         let output = base.join(output_path(
             output.as_deref(),
             "artifacts/bluetooth-inspect",
-        ));
+        )?);
         new_directory(&output)?;
         let summary = packets::inspect(
             input,
@@ -725,7 +760,7 @@ fn run(cli: Cli) -> Result<()> {
         let output = base.join(output_path(
             args.output.as_deref(),
             "artifacts/bluetooth-burst-inspect",
-        ));
+        )?);
         new_directory(&output)?;
         let summary = bursts::inspect(&args.input, max_input_bytes)?;
         json_file(&output.join("bursts.json"), &summary)?;

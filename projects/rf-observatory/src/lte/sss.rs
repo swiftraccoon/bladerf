@@ -1,4 +1,4 @@
-//! Match the LTE FDD secondary synchronization signal with a normal cyclic prefix.
+//! Match LTE secondary synchronization on FDD/TDD and normal/extended-CP grids.
 //!
 //! [ETSI TS 136 211 V18.0.1] clauses 6.11.2 and 6.12 define the sequences,
 //! resource mapping and OFDM timing.
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
+use super::bands::Duplex;
 use super::pss::{self, SYMBOL_SAMPLES};
 
 const BASE_SEQUENCE_LEN: usize = 31;
@@ -17,8 +18,53 @@ const SUBCARRIERS: usize = 2 * BASE_SEQUENCE_LEN;
 const CELL_GROUPS: usize = 168;
 const SUBFRAME_VARIANTS: usize = 2;
 const NORMAL_CP_SAMPLES: usize = 9;
-/// Separation of the two synchronization symbols on the normal-prefix grid.
+const LONG_NORMAL_CP_SAMPLES: usize = 10;
+const EXTENDED_CP_SAMPLES: usize = 32;
+/// Separation on the FDD normal-prefix grid, retained for dwell sizing.
 pub(super) const SYMBOL_START_DELTA: usize = SYMBOL_SAMPLES + NORMAL_CP_SAMPLES;
+/// Largest SSS-to-PSS useful-symbol separation among supported grids.
+pub(super) const MAX_SYMBOL_START_DELTA: usize = 3 * (SYMBOL_SAMPLES + EXTENDED_CP_SAMPLES);
+
+/// One supported LTE synchronization placement hypothesis.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum SyncGrid {
+    FddNormal,
+    TddNormal,
+    FddExtended,
+    TddExtended,
+}
+
+impl SyncGrid {
+    const ALL: [Self; 4] = [
+        Self::FddNormal,
+        Self::TddNormal,
+        Self::FddExtended,
+        Self::TddExtended,
+    ];
+
+    pub(super) fn duplex(self) -> Duplex {
+        match self {
+            Self::FddNormal | Self::FddExtended => Duplex::Fdd,
+            Self::TddNormal | Self::TddExtended => Duplex::Tdd,
+        }
+    }
+
+    pub(super) fn extended_cp(self) -> bool {
+        matches!(self, Self::FddExtended | Self::TddExtended)
+    }
+
+    fn symbol_start_delta(self) -> usize {
+        match self {
+            // FDD: SSS immediately precedes PSS. TDD: SSS ends one subframe
+            // before the third DwPTS symbol carrying PSS, spanning three
+            // useful-symbol intervals including the long first-symbol CP.
+            Self::FddNormal => SYMBOL_START_DELTA,
+            Self::TddNormal => 3 * SYMBOL_SAMPLES + LONG_NORMAL_CP_SAMPLES + 2 * NORMAL_CP_SAMPLES,
+            Self::FddExtended => SYMBOL_SAMPLES + EXTENDED_CP_SAMPLES,
+            Self::TddExtended => MAX_SYMBOL_START_DELTA,
+        }
+    }
+}
 const CHANNEL_POWER_FLOOR_FRACTION: f32 = 0.05;
 const MIN_SCORE: f32 = 0.50;
 const MIN_SCORE_GAP: f32 = 0.10;
@@ -84,9 +130,11 @@ const fn templates() -> Templates {
 }
 
 /// One cell identity and its position within a radio frame.
+#[derive(Clone, Copy)]
 pub(super) struct Match {
     pub(super) cell_id: u16,
     pub(super) subframe: u8,
+    pub(super) grid: SyncGrid,
     /// Normalized coherent correlation amplitude in `0.0..=1.0`.
     pub(super) score: f32,
 }
@@ -104,17 +152,37 @@ impl Matcher {
         Self { fft, scratch }
     }
 
-    /// Match the SSS preceding a PSS useful-symbol start at 1.92 MSps.
-    /// Reject incomplete symbols, weak correlation, and competing matches.
+    /// Match the SSS preceding a PSS useful-symbol start at 1.92 MSps on
+    /// every supported duplex/cyclic-prefix grid. Reject incomplete symbols,
+    /// weak correlation, competing templates, and ambiguous grids.
     pub(super) fn detect(&mut self, input: &[Complex32], peak: &pss::Peak) -> Option<Match> {
-        let templates = TEMPLATES.get(usize::from(peak.identity))?;
         let mut primary = *input.get(peak.start..)?.first_chunk::<SYMBOL_SAMPLES>()?;
-        let secondary_start = peak.start.checked_sub(SYMBOL_START_DELTA)?;
+        self.fft
+            .process_with_scratch(&mut primary, &mut self.scratch);
+        let mut found: Vec<Match> = SyncGrid::ALL
+            .into_iter()
+            .filter_map(|grid| self.detect_grid(input, peak, &primary, grid))
+            .collect();
+        found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        match found.as_slice() {
+            [best] => Some(*best),
+            [best, runner_up, ..] if best.score - runner_up.score >= MIN_SCORE_GAP => Some(*best),
+            _ => None,
+        }
+    }
+
+    fn detect_grid(
+        &mut self,
+        input: &[Complex32],
+        peak: &pss::Peak,
+        primary: &[Complex32; SYMBOL_SAMPLES],
+        grid: SyncGrid,
+    ) -> Option<Match> {
+        let templates = TEMPLATES.get(usize::from(peak.identity))?;
+        let secondary_start = peak.start.checked_sub(grid.symbol_start_delta())?;
         let mut secondary = *input
             .get(secondary_start..)?
             .first_chunk::<SYMBOL_SAMPLES>()?;
-        self.fft
-            .process_with_scratch(&mut primary, &mut self.scratch);
         self.fft
             .process_with_scratch(&mut secondary, &mut self.scratch);
 
@@ -171,6 +239,7 @@ impl Matcher {
         Some(Match {
             cell_id: (3 * (best_index / 2)) as u16 + u16::from(peak.identity),
             subframe: if best_index.is_multiple_of(2) { 0 } else { 5 },
+            grid,
             score,
         })
     }
@@ -222,16 +291,24 @@ mod tests {
     }
 
     fn waveform(sss: [Complex32; SUBCARRIERS]) -> (Vec<Complex32>, pss::Peak) {
+        waveform_with_delta(sss, SyncGrid::FddNormal.symbol_start_delta())
+    }
+
+    fn waveform_with_delta(
+        sss: [Complex32; SUBCARRIERS],
+        delta: usize,
+    ) -> (Vec<Complex32>, pss::Peak) {
         let mut input = vec![Complex32::default(); 17];
+        let secondary_start = input.len();
         input.extend(symbol(sss, 1.10));
-        let pss = symbol(pss::sequence(2), -0.74);
-        input.extend(&pss[SYMBOL_SAMPLES - NORMAL_CP_SAMPLES..]);
+        input.resize(secondary_start + delta, Complex32::default());
         let peak = pss::Peak {
             start: input.len(),
             identity: 2,
             score: 1.0,
+            carrier_offset: 0.0,
         };
-        input.extend(pss);
+        input.extend(symbol(pss::sequence(2), -0.74));
         (input, peak)
     }
 
@@ -245,8 +322,30 @@ mod tests {
             let found = matcher.detect(&input, &peak).unwrap();
             assert_eq!(found.cell_id, 503);
             assert_eq!(found.subframe, expected_subframe);
+            assert_eq!(found.grid, SyncGrid::FddNormal);
             assert!(found.score > 0.99);
         }
+    }
+
+    #[test]
+    fn recognizes_tdd_and_extended_cp_placements() {
+        let mut matcher = Matcher::new();
+        for grid in [
+            SyncGrid::TddNormal,
+            SyncGrid::FddExtended,
+            SyncGrid::TddExtended,
+        ] {
+            let (input, peak) =
+                waveform_with_delta(signs(GROUP_167_SUBFRAME_5), grid.symbol_start_delta());
+            let found = matcher.detect(&input, &peak).unwrap();
+            assert_eq!(found.cell_id, 503);
+            assert_eq!(found.subframe, 5);
+            assert_eq!(found.grid, grid);
+            assert!(found.score > 0.99);
+        }
+        assert_eq!(SyncGrid::TddNormal.symbol_start_delta(), 412);
+        assert_eq!(SyncGrid::TddNormal.duplex(), Duplex::Tdd);
+        assert!(SyncGrid::TddExtended.extended_cp());
     }
 
     #[test]

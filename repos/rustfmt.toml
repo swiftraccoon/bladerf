@@ -1,0 +1,2 @@
+# Upstream crates use their own Cargo edition or nearer rustfmt configuration.
+# Stop rustfmt from inheriting the authored workspace's Rust 2024 overrides.

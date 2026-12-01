@@ -11,7 +11,7 @@ use rustix::fs::{Mode, OFlags, open};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::candidates::{CHANNEL_SAMPLE_RATE_HZ, RECOVERED_CHIP_RATE_HZ, u16_le, u32_le, u64_le};
+use crate::archive::{CHANNEL_SAMPLE_RATE_HZ, RECOVERED_CHIP_RATE_HZ, u16_le, u32_le, u64_le};
 
 const MAGIC: &[u8; 8] = b"I154IDX\0";
 const HEADER_BYTES: usize = 24;

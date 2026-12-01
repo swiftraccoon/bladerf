@@ -124,7 +124,7 @@ pub(super) fn run(root: &Path, args: &BackgroundControls, interrupted: &AtomicBo
     let output = root.join(crate::output_path(
         args.output.as_deref(),
         "artifacts/bluetooth-background-controls",
-    ));
+    )?);
     crate::new_directory(&output)?;
     publish_report(&output.join("background-controls.json"), &encoded)?;
     crate::print_summary(&report, "Background-controls directory", &output)

@@ -24,9 +24,6 @@ use super::replay::{BudgetUnit, Work};
 pub(crate) struct Args {
     /// Directory containing a completed sweep or series and its saved IQ.
     capture_directory: PathBuf,
-    /// Read the capture as a repeated sweep series.
-    #[arg(long)]
-    series: bool,
     /// Synchronization profile as SS_REF_HZ:SCS_KHZ. Repeat for up to 16 profiles.
     #[arg(long, required_unless_present = "nr_raster", conflicts_with = "nr_raster", value_parser = Profile::parse)]
     profile: Vec<Profile>,
@@ -35,6 +32,15 @@ pub(crate) struct Args {
     /// Verify public broadcast blocks and report CRC-valid master information.
     #[arg(long)]
     nr_pbch: bool,
+    /// Decode SIB1 (15 kHz tier) for PBCH-confirmed cells.
+    #[arg(long)]
+    nr_sib1: bool,
+    /// Blind-search count-only paging/RAR metadata (implies --nr-sib1).
+    #[arg(long)]
+    nr_paging: bool,
+    /// Decode SIB1-scheduled later system information (implies --nr-sib1).
+    #[arg(long)]
+    nr_system_information: bool,
     /// Maximum original-rate samples selected from an eligible dwell.
     #[arg(long, default_value_t = nr::MAX_PREFIX_SAMPLES, value_parser = clap::value_parser!(u64).range(1..=nr::MAX_PREFIX_SAMPLES))]
     max_samples_per_dwell: u64,
@@ -54,7 +60,7 @@ pub(crate) struct Args {
 }
 
 /// Select the standard global NR synchronization raster for offline replay.
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, clap::Args)]
 pub(super) struct RasterArgs {
     /// Generate profiles from the global NR synchronization raster.
     #[arg(long)]
@@ -175,6 +181,14 @@ pub(super) struct Report<'a> {
     pub(super) cell_reports: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pbch_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) sib1_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) paging_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rar_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) system_information_reports: Option<usize>,
     profiles: Vec<Coverage>,
     dwells: Vec<Attempt<'a>>,
 }
@@ -185,6 +199,9 @@ pub(super) struct Plan<'a> {
     max_samples_per_dwell: u64,
     raster: Option<RasterScope>,
     decode_pbch: bool,
+    decode_sib1: bool,
+    decode_paging: bool,
+    decode_system_information: bool,
     work: Work,
     profiles: Vec<Coverage>,
     dwells: Vec<Dwell<'a>>,
@@ -353,6 +370,9 @@ fn prepare_coverage<'a>(
         max_samples_per_dwell,
         raster,
         decode_pbch: false,
+        decode_sib1: false,
+        decode_paging: false,
+        decode_system_information: false,
         work,
         profiles,
         dwells,
@@ -380,6 +400,32 @@ struct Preview<'a> {
 impl<'a> Plan<'a> {
     pub(super) fn with_pbch(mut self, enabled: bool) -> Self {
         self.decode_pbch = enabled;
+        self
+    }
+
+    pub(super) fn with_sib1(mut self, enabled: bool) -> Self {
+        self.decode_sib1 = enabled;
+        if enabled {
+            self.decode_pbch = true;
+        }
+        self
+    }
+
+    pub(super) fn with_paging(mut self, enabled: bool) -> Self {
+        self.decode_paging = enabled;
+        if enabled {
+            self.decode_pbch = true;
+            self.decode_sib1 = true;
+        }
+        self
+    }
+
+    pub(super) fn with_system_information(mut self, enabled: bool) -> Self {
+        self.decode_system_information = enabled;
+        if enabled {
+            self.decode_pbch = true;
+            self.decode_sib1 = true;
+        }
         self
     }
 
@@ -429,18 +475,35 @@ impl<'a> Plan<'a> {
     /// Assemble the standalone receipt after all replay requests complete.
     fn finish(self) -> Report<'a> {
         debug_assert!(self.next_request().is_none());
-        let (cell_reports, pbch_reports) = self
+        let (
+            cell_reports,
+            pbch_reports,
+            sib1_reports,
+            paging_reports,
+            rar_reports,
+            system_information_reports,
+        ) = self
             .attempts
             .iter()
             .filter_map(|attempt| match &attempt.outcome {
                 Outcome::ShortDwell { .. } => None,
                 Outcome::Replayed { replay } => Some(replay),
             })
-            .fold((0, 0), |(cells, blocks), replay| {
-                (cells + replay.cell_count(), blocks + replay.pbch_count())
-            });
+            .fold(
+                (0, 0, 0, 0, 0, 0),
+                |(cells, blocks, sib1s, paging, rar, system_information), replay| {
+                    (
+                        cells + replay.cell_count(),
+                        blocks + replay.pbch_count(),
+                        sib1s + replay.sib1_count(),
+                        paging + replay.paging_count(),
+                        rar + replay.rar_count(),
+                        system_information + replay.system_information_count(),
+                    )
+                },
+            );
         Report {
-            schema_version: 1,
+            schema_version: 2,
             operation: "identify_nr_in_saved_sweeps",
             capture_kind: self.capture.kind(),
             source_capture_sha256: self.capture.source_receipt_sha256(),
@@ -451,6 +514,12 @@ impl<'a> Plan<'a> {
             work: self.work,
             cell_reports,
             pbch_reports: self.decode_pbch.then_some(pbch_reports),
+            sib1_reports: self.decode_sib1.then_some(sib1_reports),
+            paging_reports: self.decode_paging.then_some(paging_reports),
+            rar_reports: self.decode_paging.then_some(rar_reports),
+            system_information_reports: self
+                .decode_system_information
+                .then_some(system_information_reports),
             profiles: self.profiles,
             dwells: self.attempts,
         }
@@ -474,9 +543,13 @@ impl<'a> Task<'a> for Plan<'a> {
                 profiles: std::mem::take(&mut dwell.profiles),
             }
         } else {
-            let replayer = self
-                .replayer
-                .get_or_insert_with(|| nr::Replayer::new().with_pbch(self.decode_pbch));
+            let replayer = self.replayer.get_or_insert_with(|| {
+                nr::Replayer::new()
+                    .with_pbch(self.decode_pbch)
+                    .with_sib1(self.decode_sib1)
+                    .with_paging(self.decode_paging)
+                    .with_system_information(self.decode_system_information)
+            });
             let replay = if self.raster.is_some() {
                 replayer.replay_buffered(
                     input,
@@ -512,9 +585,14 @@ impl<'a> Task<'a> for Plan<'a> {
 }
 
 /// Verify NR synchronization in each eligible prefix before reporting results.
-pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn identify(
+    root: &Path,
+    kind: crate::identify::SweepKind,
+    args: Args,
+    stop: &AtomicBool,
+) -> Result<()> {
     check_stop(stop)?;
-    let capture = CompletedCapture::open(&root.join(args.capture_directory), args.series)?;
+    let capture = CompletedCapture::open(&root.join(args.capture_directory), kind.is_series())?;
     let plan = if args.raster.nr_raster {
         prepare_raster(
             &capture,
@@ -532,7 +610,10 @@ pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()>
             stop,
         )
     }?
-    .with_pbch(args.nr_pbch);
+    .with_pbch(args.nr_pbch)
+    .with_sib1(args.nr_sib1)
+    .with_paging(args.nr_paging)
+    .with_system_information(args.nr_system_information);
     if args.plan_only {
         return plan.print(stop);
     }

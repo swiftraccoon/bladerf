@@ -19,7 +19,7 @@ with no radio attached. The adapter's `fixture` subcommand reads binary frames
 from standard input. Use the observatory command above to drive it.
 
 For capture on hardware, follow the RF observatory's
-[guarded Profile-2 capture procedure](../../projects/rf-observatory/docs/guide.md#guarded-profile-2-ram-capture).
+[guarded Profile-2 capture procedure](../../projects/rf-observatory/docs/fpga-capture.md#guarded-profile-2-ram-capture).
 
 ## Guides
 

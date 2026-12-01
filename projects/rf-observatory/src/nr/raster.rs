@@ -17,7 +17,6 @@ const LOW_STEP_HZ: u64 = 1_200_000;
 const LOW_OFFSET_STEP_HZ: u64 = 50_000;
 const MID_START_HZ: u64 = 3_000_000_000;
 const MID_STEP_HZ: u64 = 1_440_000;
-const MID_FIRST_GSCN: u32 = 7_499;
 /// Receiver spacings used when a raster request does not select one.
 pub(crate) const SPACINGS_HZ: [u32; 2] = [15_000, 30_000];
 
@@ -88,23 +87,14 @@ pub(crate) fn entries(bounds: Bounds, spacings_hz: &[u32]) -> Result<Vec<Entry>>
         .into_iter()
         .filter(|spacing| spacings_hz.contains(spacing));
 
-    let below_3_ghz = (1..=2_499_u32).flat_map(|n| {
-        [(1, 0), (3, 1), (5, 2)].map(move |(m, index)| {
-            let frequency_hz = u64::from(n) * LOW_STEP_HZ + m * LOW_OFFSET_STEP_HZ;
-            let gscn = 3 * n - 1 + index;
-            (frequency_hz, gscn)
-        })
-    });
-    let at_or_above_3_ghz = (0..=14_756_u32).map(|n| {
-        (
-            MID_START_HZ + u64::from(n) * MID_STEP_HZ,
-            MID_FIRST_GSCN + n,
-        )
-    });
+    let below_3_ghz = (1..=2_499_u64)
+        .flat_map(|n| [1, 3, 5].map(move |m| n * LOW_STEP_HZ + m * LOW_OFFSET_STEP_HZ));
+    let at_or_above_3_ghz = (0..=14_756_u64).map(|n| MID_START_HZ + n * MID_STEP_HZ);
     Ok(below_3_ghz
         .chain(at_or_above_3_ghz)
-        .take_while(|&(frequency_hz, _)| frequency_hz < bounds.upper_hz)
-        .filter(|&(frequency_hz, _)| bounds.contains(frequency_hz))
+        .take_while(|&hz| hz < bounds.upper_hz)
+        .filter(|&hz| bounds.contains(hz))
+        .filter_map(|hz| bladerf_sweep::nr_gscn(hz).map(|gscn| (hz, gscn)))
         .flat_map(|(ss_ref_hz, gscn)| {
             selected_spacings
                 .clone()

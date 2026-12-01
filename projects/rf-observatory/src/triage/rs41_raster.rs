@@ -8,9 +8,10 @@ use std::vec::IntoIter;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+use crate::identify::{DEFAULT_RETAINED_FRAMES, MAX_RETAINED_FRAMES};
 use crate::private_output::publish_json_file;
+use crate::rs41::MIN_SWEEP_SAMPLES;
 use crate::rs41::raster::{self, BAND_LOWER_HZ, BAND_UPPER_HZ, Bounds, GRID_SPACING_HZ, Grid};
-use crate::rs41::{DEFAULT_RETAINED_FRAMES, MAX_RETAINED_FRAMES, MIN_SWEEP_SAMPLES};
 use crate::{MAX_SAMPLES, SAMPLE_RATE};
 
 use super::admission::{CompletedCapture, Tune};
@@ -27,9 +28,6 @@ const Q11_SAMPLE_BYTES: u64 = 4;
 pub(crate) struct Args {
     /// Directory containing a completed sweep or series receipt and its saved IQ.
     capture_directory: PathBuf,
-    /// Read the capture as a repeated sweep series.
-    #[arg(long)]
-    series: bool,
     /// First candidate channel in hertz, inclusive and aligned to the raster.
     #[arg(long, default_value_t = BAND_LOWER_HZ)]
     lower_hz: u64,
@@ -427,10 +425,15 @@ impl<'a> Task<'a> for Plan<'a> {
 /// # Errors
 /// Rejects invalid or changed captures, bad raster bounds, an over-budget
 /// plan, invalid IQ, interruption, or failed report publication.
-pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn identify(
+    root: &Path,
+    kind: crate::identify::SweepKind,
+    args: Args,
+    stop: &AtomicBool,
+) -> Result<()> {
     check_stop(stop)?;
     let bounds = Bounds::new(args.lower_hz, args.upper_hz)?;
-    let capture = CompletedCapture::open(&root.join(&args.capture_directory), args.series)?;
+    let capture = CompletedCapture::open(&root.join(&args.capture_directory), kind.is_series())?;
     let limits = Limits {
         max_samples_per_dwell: args.max_samples_per_dwell,
         max_total_samples: None,

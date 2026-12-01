@@ -6,9 +6,9 @@ use std::ops::{Range, RangeInclusive};
 use anyhow::{Context, Result, ensure};
 
 use crate::dsp::{AdsbChannel, SensorChannel};
-use crate::lte::raster::{self as lte, GRID_SPACING_HZ, GUARDED_CARRIER_OFFSET_HZ};
+use crate::lte::raster::{self as lte, GRID_SPACING_HZ};
 use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
-use crate::signal_profile::SignalProfile;
+use crate::signal_profile::{LteRange, SignalProfile};
 use crate::spectrum::USABLE_HALF_SPAN_HZ;
 use crate::{
     MAX_CENTER_HZ, MIN_CENTER_HZ, SAMPLE_RATE, adsb, ais, aprs, dect, dmr, efergy, halow, morse,
@@ -115,7 +115,7 @@ fn narrow_requests(profile: &SignalProfile, default_dwell_ms: u64) -> Result<Vec
         requests.push((
             from_range(bounds),
             dwell_ms(
-                default_dwell_ms,
+                default_dwell_ms.max(profile.lora_packet_dwell_ms.unwrap_or(0)),
                 entry.minimum_capture_samples(profile.packet_interpretations.select(entry)),
             ),
         ));
@@ -241,24 +241,31 @@ fn cover_nr_raster(
 
 fn cover_lte_raster(
     centers: &mut BTreeMap<u64, u64>,
-    carrier_range: RangeInclusive<u64>,
+    carrier_range: LteRange,
     minimum_ms: u64,
 ) -> Result<()> {
-    let mut carrier_hz = *carrier_range.start();
-    let last_hz = *carrier_range.end();
+    let mut carrier_hz = carrier_range.lower_hz;
+    let last_hz = carrier_range.upper_hz;
+    let reach_hz = carrier_range.max_offset_hz() - ACQUISITION_CENTER_TOLERANCE_HZ;
     loop {
-        let reach_hz = GUARDED_CARRIER_OFFSET_HZ;
         let earliest_hz = carrier_hz.saturating_sub(reach_hz).max(MIN_CENTER_HZ);
         let latest_hz = (carrier_hz + reach_hz).min(MAX_CENTER_HZ);
         ensure!(
             earliest_hz <= latest_hz,
             "LTE carrier {carrier_hz} Hz cannot be covered from a supported tuning center"
         );
+        // Favor the furthest covered carrier on a wideband visit. For a
+        // single carrier this puts the full LTE grid at the capture center.
+        let preferred_hz = if carrier_range.full_bandwidth {
+            last_hz.clamp(earliest_hz, latest_hz)
+        } else {
+            latest_hz
+        };
         let center_hz = centers
             .range(earliest_hz..=latest_hz)
             .rev()
             .find_map(|(&center_hz, &dwell_ms)| (dwell_ms >= minimum_ms).then_some(center_hz))
-            .unwrap_or(latest_hz);
+            .unwrap_or(preferred_hz);
         include_center(centers, center_hz, minimum_ms)?;
         let covered_through_hz = (center_hz + reach_hz) / GRID_SPACING_HZ * GRID_SPACING_HZ;
         if covered_through_hz >= last_hz {
@@ -335,7 +342,7 @@ pub(super) fn plan(
     if let Some(range) = &profile.lte_range_hz {
         cover_lte_raster(
             &mut centers,
-            range.lower_hz..=range.upper_hz,
+            *range,
             dwell_ms(default_dwell_ms, lte::MIN_SWEEP_SAMPLES),
         )?;
     }
@@ -369,6 +376,25 @@ pub(super) fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_dwell_extends_only_the_selected_lora_band() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let profile = root.path().join("profile.json");
+        std::fs::write(&profile, br#"{"schema_version":1,"adsb":true,"lora_packet_profile":["906875000:250000:11:43"],"lora_packet_dwell_ms":750}"#)?;
+        let result = plan(&crate::signal_profile::read(&profile)?, 40, u64::MAX)?;
+        assert_eq!(result.centers_hz.len(), 2);
+        assert_eq!(
+            result
+                .dwell_ms_by_center
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            [750]
+        );
+        assert_eq!(result.planned_iq_bytes, 790 * SAMPLES_PER_MS * 4);
+        Ok(())
+    }
 
     #[test]
     fn covers_shifted_dmr_channels_and_band_ends_at_readback_extremes() -> Result<()> {
@@ -639,9 +665,14 @@ mod tests {
     fn covers_a_wide_lte_grid_at_both_readback_edges() -> Result<()> {
         let first_hz = 702_000_000;
         let last_hz = 917_000_000;
-        let retained_hz = first_hz + GUARDED_CARRIER_OFFSET_HZ;
+        let range = LteRange {
+            lower_hz: first_hz,
+            upper_hz: last_hz,
+            full_bandwidth: false,
+        };
+        let retained_hz = first_hz + range.max_offset_hz() - ACQUISITION_CENTER_TOLERANCE_HZ;
         let mut centers = BTreeMap::from([(retained_hz, 150)]);
-        cover_lte_raster(&mut centers, first_hz..=last_hz, 40)?;
+        cover_lte_raster(&mut centers, range, 40)?;
         assert_eq!(centers[&retained_hz], 150);
         assert_eq!(centers.len(), 16);
         for carrier_hz in (first_hz..=last_hz).step_by(GRID_SPACING_HZ as usize) {
@@ -653,9 +684,39 @@ mod tests {
                     ]
                     .into_iter()
                     .all(|observed| {
-                        lte::covered_centers(observed, carrier_hz, carrier_hz).is_some()
+                        lte::covered_centers(
+                            observed,
+                            LteRange {
+                                lower_hz: carrier_hz,
+                                upper_hz: carrier_hz,
+                                ..range
+                            },
+                        )
+                        .is_some()
                     })
             }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_lte_data_fits_every_carrier_without_charging_partial_dwells() -> Result<()> {
+        for upper_hz in [751_000_000, 758_000_000] {
+            let range = LteRange {
+                lower_hz: 751_000_000,
+                upper_hz,
+                full_bandwidth: true,
+            };
+            let mut centers = BTreeMap::new();
+            cover_lte_raster(&mut centers, range, 40)?;
+            if range.lower_hz == range.upper_hz {
+                assert!(centers.contains_key(&range.lower_hz));
+            }
+            for hz in (range.lower_hz..=upper_hz).step_by(GRID_SPACING_HZ as usize) {
+                assert!(centers.keys().any(|&center| {
+                    center.abs_diff(hz) + ACQUISITION_CENTER_TOLERANCE_HZ <= range.max_offset_hz()
+                }));
+            }
         }
         Ok(())
     }

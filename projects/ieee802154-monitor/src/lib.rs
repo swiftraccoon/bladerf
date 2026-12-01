@@ -7,5 +7,6 @@
 //! identity or complete reception.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub mod channelize;

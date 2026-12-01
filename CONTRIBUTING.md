@@ -37,17 +37,15 @@ from reusable parsing, calculations and DSP. Express units, sample formats and
 ownership clearly; propagate input/device errors with context. Document blocking,
 shutdown and partial-output behavior where callers need to understand it.
 
-Run checks relevant to the change. Prepare the native dependencies and apply
-the [Wi-Fi dependency patches](projects/wifi-monitor/docs/guide.md#build-and-check)
-before the workspace checks. The libcrafter formatting patch keeps the workspace
-formatter within the intended source boundary.
+Run focused checks while editing and the [host verification matrix](docs/VERIFYING.md)
+before a checkpoint. From the repository root:
 
 ```sh
-cargo fmt --all -- --check
-cargo test --locked --workspace --all-features
-cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
-cargo doc --locked --workspace --all-features --no-deps
+cargo verify
 ```
+
+The command exercises all three pinned Rust workspaces, their feature boundaries,
+public documentation, lockfile advisories and the strict handbook build.
 
 Ordinary tests leave the opt-in hardware test ignored. Use meaningful tests for
 observable behavior and failure paths, and distinguish host checks from device

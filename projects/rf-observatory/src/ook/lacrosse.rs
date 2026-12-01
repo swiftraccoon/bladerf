@@ -80,7 +80,7 @@ fn payload(pulses: &[Pulse]) -> Option<Reading> {
     }
 
     let [id, flags_and_temperature, temperature_low, humidity, digest] = bytes;
-    let temperature = u16::from_be_bytes([flags_and_temperature & 0x0f, temperature_low]);
+    let temperature = i16::from_be_bytes([flags_and_temperature & 0x0f, temperature_low]);
     if id == 0 || !(1..=100).contains(&humidity) || !(100..=1900).contains(&temperature) {
         return None;
     }
@@ -88,6 +88,8 @@ fn payload(pulses: &[Pulse]) -> Option<Reading> {
     (frame_digest(body) == digest).then_some(Reading::LaCrosse {
         id,
         channel: (flags_and_temperature >> 4) & 0x03,
+        temperature_deci_c: temperature - 500,
+        humidity_percent: humidity,
     })
 }
 
@@ -150,7 +152,9 @@ mod tests {
                 reading,
                 Reading::LaCrosse {
                     id: 0xe7,
-                    channel: 1
+                    channel: 1,
+                    temperature_deci_c: -200,
+                    humidity_percent: 10,
                 }
             ));
             assert_eq!(extent, FRAME_COUNT..2 * FRAME_COUNT);
@@ -174,7 +178,8 @@ mod tests {
                 reading,
                 Reading::LaCrosse {
                     id: 0xb1,
-                    channel: 0
+                    channel: 0,
+                    ..
                 }
             ));
             let start = count * (FRAME_COUNT + 1);
@@ -198,7 +203,8 @@ mod tests {
                 reading,
                 Reading::LaCrosse {
                     id: 0x43,
-                    channel: 0
+                    channel: 0,
+                    ..
                 }
             ));
             count += 1;

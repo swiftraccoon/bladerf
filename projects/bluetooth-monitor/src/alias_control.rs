@@ -627,7 +627,7 @@ pub(crate) fn run(root: &Path, args: &AliasControl, interrupted: &AtomicBool) ->
     let output = root.join(crate::output_path(
         args.output.as_deref(),
         "artifacts/bluetooth-alias-control",
-    ));
+    )?);
     crate::new_directory(&output)?;
     publish_report(&output.join("alias-control.json"), &encoded)?;
     crate::print_summary(&report, "Alias-control directory", &output)

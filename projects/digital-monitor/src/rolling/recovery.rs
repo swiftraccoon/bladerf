@@ -1,6 +1,6 @@
 //! Supervise independent rolling capture epochs within one bounded session.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::report::{self, OverallState};
 
-use super::{Arguments, run_epoch};
+use super::{Arguments, empty_marker_exists, run_epoch};
 
 const RESTART_BACKOFF: Duration = Duration::from_secs(1);
 const BACKOFF_POLL: Duration = Duration::from_millis(25);
@@ -82,26 +82,9 @@ struct SessionReport {
     error: Option<String>,
 }
 
-fn finish_requested(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_file() && metadata.len() == 0,
-                "finish marker {} must be a direct empty regular file",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => {
-            Err(error).with_context(|| format!("inspect finish marker {}", path.display()))
-        }
-    }
-}
-
 /// Relay the session stop request to the active receiver's epoch directory.
 pub(super) fn relay_finish(session_marker: &Path, epoch_output: &Path) -> Result<()> {
-    if !finish_requested(session_marker)? {
+    if !empty_marker_exists(session_marker)? {
         return Ok(());
     }
     let marker = epoch_output.join("finish");
@@ -117,7 +100,7 @@ pub(super) fn relay_finish(session_marker: &Path, epoch_output: &Path) -> Result
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             ensure!(
-                finish_requested(&marker)?,
+                empty_marker_exists(&marker)?,
                 "epoch finish marker disappeared"
             );
         }
@@ -169,7 +152,7 @@ fn run_session(
             if stop.load(Ordering::Relaxed) {
                 return Ok(StopReason::Interrupted);
             }
-            if finish_requested(&marker)? {
+            if empty_marker_exists(&marker)? {
                 return Ok(if epochs.is_empty() {
                     StopReason::Finished
                 } else {
@@ -220,7 +203,7 @@ fn run_session(
                 OverallState::Interrupted => return Ok(StopReason::Interrupted),
                 OverallState::Failed => {}
             }
-            if finish_requested(&marker)? {
+            if empty_marker_exists(&marker)? {
                 return Ok(StopReason::FinishAfterFailure);
             }
             if !end.restartable {
@@ -280,6 +263,7 @@ fn run_session(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -399,7 +383,7 @@ mod tests {
         File::create(&marker)?;
         relay_finish(&marker, &epoch)?;
         relay_finish(&marker, &epoch)?;
-        assert!(finish_requested(&epoch.join("finish"))?);
+        assert!(empty_marker_exists(&epoch.join("finish"))?);
         fs::write(epoch.join("finish"), b"invalid")?;
         assert!(relay_finish(&marker, &epoch).is_err());
         Ok(())

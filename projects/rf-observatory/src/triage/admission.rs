@@ -14,17 +14,16 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use bladerf_sweep::{RecordedVisit, SweepRequest};
 #[cfg(target_os = "linux")]
 use nix::fcntl::OFlag;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::file_pin;
 use crate::file_pin::same_file;
-use crate::receiver::{
-    self, ACQUISITION_CENTER_TOLERANCE_HZ, ACQUISITION_SIDECAR_LIMIT, SampleTiming,
-};
-use crate::sweep::{CompletedOperation, plan, tune_directory_name};
-use crate::{MAX_CENTER_HZ, MIN_CENTER_HZ, SAMPLE_RATE, file_pin};
+use crate::receiver::{self, ACQUISITION_SIDECAR_LIMIT, SampleTiming};
+use crate::sweep::{CompletedOperation, plan};
 
 pub(super) use self::series::Series;
 
@@ -157,11 +156,8 @@ impl SeriesSource {
 #[derive(Debug, Deserialize)]
 struct Receipt {
     schema_version: u32,
-    operation: CompletedOperation,
-    lower_hz: u64,
-    upper_hz: u64,
-    requested_bands: Option<Vec<plan::Band>>,
-    requested_band_dwells: Option<Vec<plan::BandDwell>>,
+    #[serde(flatten)]
+    request: SweepRequest,
     antenna: u8,
     gain_db: f64,
     dwell_ms: u64,
@@ -195,24 +191,9 @@ struct NativeTiming {
 
 #[derive(Debug, Deserialize)]
 struct TuneRecord {
-    directory: String,
-    requested_center_hz: u64,
-    observed_center_hz: u64,
-    observed_bands: [plan::Band; 2],
-    dwell_ms: Option<u64>,
+    #[serde(flatten)]
+    visit: RecordedVisit,
     sample_timing: Option<SampleTiming>,
-}
-
-impl TuneRecord {
-    fn samples(&self, default_dwell_ms: u64) -> Result<u64> {
-        let dwell_ms = self.dwell_ms.unwrap_or(default_dwell_ms);
-        ensure!(
-            (1..=plan::MAX_DWELL_MS).contains(&dwell_ms),
-            "invalid sweep dwell duration at {}",
-            self.directory
-        );
-        Ok(dwell_ms * (u64::from(SAMPLE_RATE) / 1_000))
-    }
 }
 
 impl Receipt {
@@ -222,11 +203,6 @@ impl Receipt {
             "unsupported sweep receipt version"
         );
         ensure!(
-            (1..=plan::MAX_TUNES).contains(&self.tunes.len())
-                && (1..=plan::MAX_DWELL_MS).contains(&self.dwell_ms),
-            "invalid sweep tune count or dwell duration"
-        );
-        ensure!(
             (1..=2).contains(&self.antenna) && (0.0..=71.0).contains(&self.gain_db),
             "invalid sweep antenna or gain"
         );
@@ -234,100 +210,18 @@ impl Receipt {
             !self.check_continuity || self.antenna == 1,
             "sweep continuity checks require RX1"
         );
-        if let Some(visits) = &self.visit_centers_hz {
-            ensure!(
-                self.tunes
-                    .iter()
-                    .map(|tune| tune.requested_center_hz)
-                    .eq(visits.iter().copied()),
-                "sweep visit order differs from the requested tune centers"
-            );
-        } else {
-            ensure!(
-                self.tunes.is_sorted_by(
-                    |left, right| left.requested_center_hz < right.requested_center_hz
-                ),
-                "sweep requested centers must be strictly increasing"
-            );
-        }
-        let mut iq_bytes = 0;
-        for (index, tune) in self.tunes.iter().enumerate() {
-            ensure!(
-                tune.directory == tune_directory_name(index),
-                "unexpected sweep tune directory at index {index}"
-            );
-            ensure!(
-                (MIN_CENTER_HZ..=MAX_CENTER_HZ).contains(&tune.requested_center_hz)
-                    && tune.observed_center_hz.abs_diff(tune.requested_center_hz)
-                        <= ACQUISITION_CENTER_TOLERANCE_HZ,
-                "invalid requested or observed center at {}",
-                tune.directory
-            );
-            ensure!(
-                tune.observed_bands == plan::observed_bands(tune.observed_center_hz, 0),
-                "invalid observed band geometry at {}",
-                tune.directory
-            );
+        self.request.admit_pass(
+            self.dwell_ms,
+            self.iq_bytes,
+            self.visit_centers_hz.as_deref(),
+            self.tunes.iter().map(|tune| &tune.visit),
+        )?;
+        for tune in &self.tunes {
             ensure!(
                 tune.sample_timing.is_some() == self.check_continuity,
                 "sweep sample timing differs from the continuity request at {}",
-                tune.directory
+                tune.visit.directory
             );
-            iq_bytes += tune.samples(self.dwell_ms)? * BYTES_PER_SAMPLE;
-        }
-        ensure!(
-            self.iq_bytes == iq_bytes,
-            "sweep IQ bytes differ from the sum of its tune extents"
-        );
-        match self.operation {
-            CompletedOperation::Sequential => {
-                ensure!(
-                    self.lower_hz >= MIN_CENTER_HZ
-                        && self.lower_hz < self.upper_hz
-                        && self.upper_hz <= MAX_CENTER_HZ,
-                    "invalid requested sweep bounds"
-                );
-                ensure!(
-                    plan::covers(
-                        self.lower_hz,
-                        self.upper_hz,
-                        self.tunes.iter().flat_map(|tune| tune.observed_bands)
-                    ),
-                    "completed sweep receipt leaves a coverage gap"
-                );
-            }
-            CompletedOperation::Targeted => {
-                let centers = self.tunes.iter().map(|tune| tune.requested_center_hz);
-                ensure!(
-                    centers.clone().min() == Some(self.lower_hz)
-                        && centers.max().map(|center| center + 1) == Some(self.upper_hz),
-                    "targeted sweep bounds differ from the requested centers"
-                );
-            }
-        }
-        ensure!(
-            self.requested_band_dwells.is_none() || self.requested_bands.is_some(),
-            "requested band dwell overrides require requested bands"
-        );
-        if let Some(bands) = &self.requested_bands {
-            ensure!(
-                self.operation == CompletedOperation::Targeted,
-                "requested bands require a targeted sweep receipt"
-            );
-            plan::validate_requested_bands(bands)?;
-            let overrides = self.requested_band_dwells.as_deref();
-            ensure!(
-                overrides.is_none_or(|dwells| !dwells.is_empty()),
-                "requested band dwell overrides must be nonempty when present"
-            );
-            plan::verify_band_dwells(
-                bands,
-                overrides.unwrap_or_default(),
-                self.dwell_ms,
-                self.tunes
-                    .iter()
-                    .map(|tune| (tune.observed_bands, tune.dwell_ms.unwrap_or(self.dwell_ms))),
-            )?;
         }
         Ok(())
     }
@@ -421,7 +315,7 @@ impl Sweep {
             .tunes
             .into_iter()
             .map(|record| {
-                let samples = record.samples(receipt.dwell_ms)?;
+                let samples = record.visit.samples(receipt.dwell_ms)?;
                 Tune::open(
                     &root,
                     &root_fd,
@@ -434,11 +328,11 @@ impl Sweep {
             .collect::<Result<Vec<_>>>()?;
         let sweep = Self {
             source_receipt_sha256,
-            operation: receipt.operation,
-            requested_range: (receipt.operation == CompletedOperation::Sequential)
-                .then_some(receipt.lower_hz..receipt.upper_hz),
-            requested_bands: receipt.requested_bands,
-            requested_band_dwells: receipt.requested_band_dwells,
+            operation: receipt.request.operation,
+            requested_range: (receipt.request.operation == CompletedOperation::Sequential)
+                .then_some(receipt.request.lower_hz..receipt.request.upper_hz),
+            requested_bands: receipt.request.requested_bands,
+            requested_band_dwells: receipt.request.requested_band_dwells,
             dwell_ms: receipt.dwell_ms,
             check_continuity: receipt.check_continuity,
             visit_centers_hz: receipt.visit_centers_hz,
@@ -520,8 +414,8 @@ impl Tune {
         antenna: u8,
         gain: f64,
     ) -> Result<Self> {
-        let path = root.join(&record.directory);
-        let directory = open_directory(&root_fd.join(&record.directory))
+        let path = root.join(&record.visit.directory);
+        let directory = open_directory(&root_fd.join(&record.visit.directory))
             .with_context(|| format!("admit direct sweep tune {}", path.display()))?;
         let directory_stamp = directory.metadata()?;
         let iq_path = descriptor_path(&directory).join(IQ_NAME);
@@ -541,14 +435,14 @@ impl Tune {
         .with_context(|| format!("admit acquisition sidecar from {}", path.display()))?;
         let metadata = receiver::validate_acquisition_metadata(
             &sidecar,
-            record.requested_center_hz,
+            record.visit.requested_center_hz,
             samples,
             antenna,
             gain,
         )
         .with_context(|| format!("validate acquisition sidecar from {}", path.display()))?;
         ensure!(
-            metadata.frequency_hz() == record.observed_center_hz,
+            metadata.frequency_hz() == record.visit.observed_center_hz,
             "sidecar observed center differs from sweep receipt for {}",
             path.display()
         );
@@ -558,9 +452,9 @@ impl Tune {
             path.display()
         );
         Ok(Self {
-            directory: record.directory,
-            requested_center_hz: record.requested_center_hz,
-            observed_center_hz: record.observed_center_hz,
+            directory: record.visit.directory,
+            requested_center_hz: record.visit.requested_center_hz,
+            observed_center_hz: record.visit.observed_center_hz,
             samples,
             sidecar_sha256: format!("{:x}", Sha256::digest(sidecar)),
             path,

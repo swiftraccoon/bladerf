@@ -6,6 +6,9 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Offline IEEE 802.15.4 channel preparation and candidate inspection"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 clap = { features = ["derive"], version = "4.5" }

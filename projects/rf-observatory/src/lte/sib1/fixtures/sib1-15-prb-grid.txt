@@ -1,0 +1,14 @@
+.abcbc...d.....a...dbdac...d.....b.....b.....d.....b...cbdbd.cbabc.baccd...d.....a.....c...bdacb...a.....d...cabab...d...accca...a.....d.....b.....d...cdbcb...b.....a.....d...aadbb
+bbdd............abba....................dadbcaba........................cbbd....aaca........bdaddbdc........daba............accb........bbaa........................dbaddbbb........
+....ccdabbcc........cbac....dbccbdaa............bcca........cbab........dbda........ddac............bdcd........cabd............adabbdcd....dcaaaabc....daaddacd....................
+cdddbcdabcdbddddddcdcacbccbccbdccaca............aaadbbadbcbbadacadadacbdadcabcbabbcc............dbdddbcacbbcdbacbbdbdcdbdcdccccacacc............bdddbacbabbcdcddddaacdbaddaacaaacacd
+caadbcbbbaababddaabdabadcdabddacbcadb.....a.....cccdaaacdcddbdbddbcdbbdccabbabcccbdad.....b.....dbdbcbadaaaddadaccbbbbcadadacbababadb.....b.....aaaddcacbbddccaaccadbcccdaddacbaaacb
+acacacbbabbcadacdadcaadbdbacdccccabb............adacad........................................................................bcdccb............cacbcbccbcbcacccdbccacddcdadadbdacdb
+abcbacacbdacaddcdbbacbdbccaabdcaaacd............dacddc........................................................................ddaddd............abccacdadbdbcbbbaacdbdbaccccdabccabc
+daadbadacdaddbbbcdadbdcbbadadbccdcab...b.....d..dbcabcabdcdcdbaaacabcdddbdbadcccdbcc...b.....b..ddbdbadcdadbbcdbcbaccbbcdcbaaccadcdb...c.....d..dbccbbcacccbdadacaacddcacadacadbcacd
+adbbdbdbbbbbccbcdbbacbdddbacbbbccbbb............ddbbcbbbdbdadabbcccbbadddddacaccbbcc............dbabdbaadcbddadcabcabbdaaaababbdadcd............cccdbdcaaababacabcabbddbaccadbdbbddc
+dbdbdbbbaaaadadbcbbbbccbbbdcbbaaabbc............bbcdbcbdacbbddaccdaaccbbaaabbcdcbcaa............cacababddbbccccccaadabbaacaacbbcbaba............cdabdcbbabbdabbdaabacdbdaacabbbbdbac
+ccaacbbcbcbbbbdbbacdadaabbdcadcdbaba............bacdaaaadaaaaadddddddddccadcddacbdaa............cdbdbaacdbdbbdcdbacaaabbbbdcacbaabcc............acabdcdcbddcdadabdcabadbcdccbccaabcb
+dbabccccddccbcaccbbbbcbbaddbaabddbabb.....d.....dbdcccddacdaaaabcbcbcaddaadaabbbdaadb.....c.....abdadcbbaacbcdbadbdcdcacaccddcabbcdba.....c.....ddcccbbacadcdcaccdbcbcdbadbabaccddcb
+aaadbdcddcdcccbdcdacaaaccbadcdcbdadb............aaacccaccbdaabbadabbbbbcdcacddcabbab............bdacccbbdbbcadbaadaacccbdabdcbdbdabd............acacadaccddabdcccadadacbcadcdddaccdc
+cacdcddbcdbadddcbdabaabdabcdabddacac............bdccdccacbabcddaddbaabcddcdabdcaaabc............ddbccddacaaabbadbabdacbbadadccdacdab............bdadaaacbadcbbcadacdcdbbcbcabcadabac

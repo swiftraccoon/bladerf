@@ -6,17 +6,15 @@ mod frame;
 pub(crate) mod raster;
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use crate::dsp::NarrowFskChannel;
-use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
-use crate::{
-    MAX_CENTER_HZ, MAX_SAMPLES, MIN_CENTER_HZ, SAMPLE_RATE, file_pin, private_output, receiver,
-};
+use crate::identify::{ChannelRecording, MAX_RETAINED_FRAMES};
+use crate::{MAX_SAMPLES, SAMPLE_RATE, file_pin, private_output, receiver};
 
 /// One-sided margin around a selected RS41 carrier.
 pub(crate) const CHANNEL_HALF_WIDTH_HZ: u64 = NarrowFskChannel::HALF_WIDTH_HZ;
@@ -25,36 +23,7 @@ pub(crate) const MIN_SWEEP_SAMPLES: u64 =
     (SAMPLE_RATE as u64 * frame::STANDARD_FRAME_BYTES as u64 * 8).div_ceil(demod::BAUD);
 /// Nominal dwell with room for one extended frame.
 pub(crate) const FRAME_DWELL_MS: u64 = 900;
-/// Default cap on detailed frame observations.
-pub(crate) const DEFAULT_RETAINED_FRAMES: usize = 256;
-/// Maximum number of detailed observations retained in one report.
-pub(crate) const MAX_RETAINED_FRAMES: usize = 4_096;
 const IQ_BYTES: u64 = 4;
-
-/// Decode RS41 frames on a selected channel in saved little-endian Q11 IQ.
-#[derive(Debug, clap::Args)]
-pub(crate) struct Args {
-    /// Saved SC16 Q11 IQ file.
-    input: PathBuf,
-    /// Observed acquisition center in hertz.
-    #[arg(long)]
-    center_hz: u64,
-    /// Nominal radiosonde carrier in hertz.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-    channel_hz: u64,
-    /// Original sample rate, either 96000 or 20000000 samples per second.
-    #[arg(long, default_value_t = SAMPLE_RATE)]
-    sample_rate_hz: u32,
-    /// Maximum original samples to analyze from sample zero.
-    #[arg(long, default_value_t = MAX_SAMPLES, value_parser = clap::value_parser!(u64).range(1..=MAX_SAMPLES))]
-    max_samples: u64,
-    /// Number of verified frame observations to retain.
-    #[arg(long, default_value_t = DEFAULT_RETAINED_FRAMES, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_RETAINED_FRAMES as u64))]
-    max_frames: usize,
-    /// New private JSON report file in an existing directory.
-    #[arg(long)]
-    output: PathBuf,
-}
 
 #[derive(Serialize)]
 struct Observation {
@@ -109,9 +78,7 @@ pub(crate) struct Channel {
 impl Channel {
     /// Check sample rate, usable band edges and the wideband center guard.
     pub(crate) fn is_covered(self) -> bool {
-        let readback_range = (MIN_CENTER_HZ - ACQUISITION_CENTER_TOLERANCE_HZ)
-            ..=(MAX_CENTER_HZ + ACQUISITION_CENTER_TOLERANCE_HZ);
-        readback_range.contains(&self.center_hz)
+        receiver::valid_center_readback(self.center_hz)
             && self.channel_hz != 0
             && NarrowFskChannel::is_covered(
                 self.sample_rate_hz,
@@ -202,9 +169,9 @@ fn check_stop(stop: &AtomicBool) -> Result<()> {
 ///
 /// # Errors
 /// Rejects invalid or changed input, interruption, and publication failures.
-pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn identify(root: &Path, args: ChannelRecording, stop: &AtomicBool) -> Result<()> {
     check_stop(stop)?;
-    let source = root.join(args.input);
+    let source = root.join(args.recording.input);
     let output = root.join(args.output);
     let (mut input, length) = file_pin::open_regular(&source, MAX_SAMPLES * IQ_BYTES)?;
     let before = input.metadata()?;
@@ -213,9 +180,9 @@ pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()>
         "RS41 input needs complete SC16 Q11 I/Q pairs"
     );
     let report = Channel {
-        center_hz: args.center_hz,
+        center_hz: args.recording.center_hz,
         channel_hz: args.channel_hz,
-        sample_rate_hz: args.sample_rate_hz,
+        sample_rate_hz: args.recording.sample_rate_hz,
     }
     .replay(
         &mut input,

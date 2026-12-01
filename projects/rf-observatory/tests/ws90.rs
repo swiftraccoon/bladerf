@@ -131,7 +131,9 @@ fn replay_distinguishes_ecowitt_families_and_shares_the_saved_iq_prefix() {
     let scalar = replay(
         root,
         &[
-            "identify-ws90",
+            "identify",
+            "iq",
+            "ws90",
             IQ_FILE,
             "--center-hz",
             &CENTER_HZ.to_string(),
@@ -161,13 +163,13 @@ fn replay_distinguishes_ecowitt_families_and_shares_the_saved_iq_prefix() {
         );
     }
 
-    let single = replay(root, &["identify-ws90-sweep", "."], "ws90-sweep.json");
+    let single = replay(root, &["identify", "sweep", "ws90", "."], "ws90-sweep.json");
     assert_eq!(single["source_capture_sha256"], sweep_sha256);
     assert_eq!(single["dwells"][0]["source_sidecar_sha256"], sidecar_sha256);
     assert_eq!(single["dwells"][0]["replay"], scalar);
     let capped = replay(
         root,
-        &["identify-ws90-sweep", ".", "--max-frames", "1"],
+        &["identify", "sweep", "ws90", ".", "--max-frames", "1"],
         "ws90-capped.json",
     );
     assert_eq!(capped["validated_frames"], 2);
@@ -184,7 +186,9 @@ fn replay_distinguishes_ecowitt_families_and_shares_the_saved_iq_prefix() {
     let combined = replay(
         root,
         &[
-            "replay-sweep",
+            "identify",
+            "sweep",
+            "combined",
             ".",
             "--signal-profile",
             "sensors.json",

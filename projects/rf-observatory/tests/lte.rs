@@ -71,7 +71,9 @@ fn replay(root: &Path, output: &str, analyzed_samples: usize) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-lte",
+            "identify",
+            "iq",
+            "lte",
             "downlink.sc16q11",
             "--center-hz",
             &CENTER_HZ.to_string(),
@@ -96,7 +98,9 @@ fn raster_replay(root: &Path, output: &str, lower_hz: u64, upper_hz: u64) -> Out
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-lte-raster",
+            "identify",
+            "iq",
+            "lte-raster",
             "downlink.sc16q11",
             "--center-hz",
             &CENTER_HZ.to_string(),
@@ -209,11 +213,19 @@ fn archive_series(root: &Path, sweeps: [&str; 2]) -> String {
     )
 }
 
-fn sweep_replay(root: &Path, output: &str, bounds: [u64; 2], extra: &[&str]) -> Output {
+fn sweep_replay(
+    root: &Path,
+    scope: &str,
+    output: &str,
+    bounds: [u64; 2],
+    extra: &[&str],
+) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-lte-sweep",
+            "identify",
+            scope,
+            "lte",
             ".",
             "--lower-hz",
             &bounds[0].to_string(),
@@ -376,10 +388,10 @@ fn sweep_series_reports_only_positive_carriers_and_preflights_aggregate_budget()
     let planned = 2 * 3 * channelized;
     let output = sweep_replay(
         root,
+        "series",
         "series.json",
         bounds,
         &[
-            "--series",
             "--lte-pbch",
             "--max-samples-per-dwell",
             &selected.to_string(),
@@ -451,9 +463,10 @@ fn sweep_series_reports_only_positive_carriers_and_preflights_aggregate_budget()
     let preview = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "replay-sweep",
+            "identify",
+            "series",
+            "combined",
             ".",
-            "--series",
             "--lte-range-hz",
             &format!("{}:{}", bounds[0], bounds[1]),
             "--lte-pbch",
@@ -475,10 +488,10 @@ fn sweep_series_reports_only_positive_carriers_and_preflights_aggregate_budget()
 
     let output = sweep_replay(
         root,
+        "series",
         "over-budget.json",
         bounds,
         &[
-            "--series",
             "--max-samples-per-dwell",
             &selected.to_string(),
             "--max-total-channelized-samples",
@@ -503,6 +516,7 @@ fn untimed_sweep_distinguishes_uncovered_carriers_from_short_dwells() {
     let edge = CENTER_HZ - 7_000_000;
     let output = sweep_replay(
         root,
+        "sweep",
         "short.json",
         [edge, edge + 200_000],
         &["--max-samples-per-dwell", "200000"],
@@ -516,7 +530,7 @@ fn untimed_sweep_distinguishes_uncovered_carriers_from_short_dwells() {
         serde_json::from_slice(&fs::read(root.join("short.json")).unwrap()).unwrap();
     assert_eq!(report["capture_kind"], "sweep");
     assert_eq!(report["source_capture_sha256"], sweep_sha256);
-    assert_eq!(report["minimum_dwell_samples"], 202_761);
+    assert_eq!(report["minimum_dwell_samples"], 206_334);
     for key in [
         "replayed_iq_samples",
         "planned_channelized_samples",

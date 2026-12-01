@@ -5,7 +5,7 @@
 //!
 //! [pinned decoder]: https://github.com/merbanan/rtl_433/blob/39542a090627861a649718f1ed302b4573120311/src/devices/acurite.c#L690-L817
 
-use super::Reading;
+use super::{Lightning, Reading, Weather};
 
 /// Extract the identifier from a parity- and checksum-validated Atlas payload.
 pub(super) fn decode_payload(bytes: &[u8], channel: u8) -> Option<Reading> {
@@ -13,25 +13,34 @@ pub(super) fn decode_payload(bytes: &[u8], channel: u8) -> Option<Reading> {
         return None;
     };
     let message_type = type_byte & 0x3f;
-    let plausible = match (message_type, bytes.len()) {
-        (0x05, 8) | (0x25, 10) => {
-            // Temperature in tenths of a degree Fahrenheit, biased by 400.
-            let temperature = (u16::from(high & 0x0f) << 7) | u16::from(mid & 0x7f);
-            temperature <= 1980 && low & 0x7f <= 100
-        }
+    let reading = match (message_type, bytes.len()) {
+        (0x05, 8) | (0x25, 10) => Weather::temperature(high, mid, low)?,
         (0x06, 8) | (0x26, 10) => {
             let direction_degrees = (u16::from(high & 0x1f) << 5) | u16::from(mid >> 2 & 0x1f);
-            direction_degrees <= 360
+            (direction_degrees <= 360).then_some(Weather::DirectionAndRain {
+                direction_degrees,
+                rain_hundredths_inch: (u16::from(mid & 3) << 7) | u16::from(low & 0x7f),
+            })?
         }
         (0x07, 8) | (0x27, 10) => {
-            // The light intensity field measures tens of lux.
-            let light = (u16::from(mid & 0x7f) << 7) | u16::from(low & 0x7f);
-            light <= 12_000
+            let light = (u32::from(mid & 0x7f) << 7) | u32::from(low & 0x7f);
+            (light <= 12_000).then_some(Weather::Light {
+                uv_index: high & 15,
+                illuminance_lux: 10 * light,
+            })?
         }
         _ => return None,
     };
     let wind_mph = ((wind & 0x7f) << 1) | (high >> 6 & 1);
-    (plausible && wind_mph <= 200).then_some(Reading::AcuriteAtlas {
+    let lightning = (bytes.len() == 10).then(|| Lightning {
+        strike_count: (u16::from(bytes[7] & 0x7f) << 2) | u16::from((bytes[8] >> 5) & 3),
+        distance_code: bytes[8] & 0x1f,
+    });
+    (wind_mph <= 200).then_some(Reading::AcuriteAtlas {
+        reading,
+        battery_ok: type_byte & 0x40 != 0,
+        wind_mph,
+        lightning,
         id: u16::from_be_bytes([header & 0x03, id_low]),
         channel,
         message_type,
@@ -52,15 +61,35 @@ mod tests {
         for (message_type, length) in [(5, 8), (6, 8), (7, 8), (37, 10), (38, 10), (39, 10)] {
             let mut payload = PAYLOAD;
             payload[2] = message_type | 0xc0;
-            assert_eq!(
-                decode_payload(&payload[..length], 1),
-                Some(Reading::AcuriteAtlas {
-                    id: 0x0142,
-                    channel: 1,
-                    message_type,
-                    sequence: 2,
-                })
-            );
+            let Some(Reading::AcuriteAtlas {
+                id,
+                channel,
+                message_type: kind,
+                sequence,
+                lightning,
+                reading,
+                ..
+            }) = decode_payload(&payload[..length], 1)
+            else {
+                panic!("expected Atlas subtype");
+            };
+            assert_eq!((id, channel, kind, sequence), (0x0142, 1, message_type, 2));
+            assert_eq!(lightning.is_some(), length == 10);
+            let expected = match message_type & 0x1f {
+                5 => Weather::Temperature {
+                    temperature_deci_f: 385,
+                    humidity_percent: 35,
+                },
+                6 => Weather::DirectionAndRain {
+                    direction_degrees: 196,
+                    rain_hundredths_inch: 163,
+                },
+                _ => Weather::Light {
+                    uv_index: 6,
+                    illuminance_lux: 22_110,
+                },
+            };
+            assert_eq!(reading, expected);
         }
     }
 

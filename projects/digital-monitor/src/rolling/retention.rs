@@ -17,7 +17,7 @@ use crate::report;
 
 use super::burst::{self, BurstReport};
 use super::clips::ClipReport;
-use super::detection::Detection;
+use super::detection::{Detection, SurveyCandidates};
 use super::direct::DirectReport;
 use super::intake::{IQ_NAME, ValidatedSegment};
 use super::overlap::TailProof;
@@ -37,6 +37,14 @@ struct Receipt<'a> {
     first_sample_ns: i64,
     end_sample_exclusive_ns: i64,
     witness_start_ns: i64,
+    center_frequency_hz: u64,
+    survey_candidates: SurveyCandidates,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validated_wifi_packets: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validated_bluetooth_packets: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validated_ieee802154_frames: Option<u64>,
     iq_sha256: &'a str,
     sidecar_sha256: &'a str,
     segment_receipt_sha256: &'a str,
@@ -210,8 +218,14 @@ pub(super) fn release_iq(
         return Ok(None);
     }
 
+    let mut survey_candidates = SurveyCandidates::default();
+    survey_candidates.include(detection)?;
+    let (wifi, bluetooth) = evidence
+        .direct
+        .map(DirectReport::validated_packets)
+        .unwrap_or_default();
     let receipt = Receipt {
-        schema_version: 1,
+        schema_version: 2,
         operation: "rolling_survey_iq_release_intent",
         index: original.index,
         start_sample: original.start_sample,
@@ -219,6 +233,14 @@ pub(super) fn release_iq(
         first_sample_ns: original.first_sample_ns,
         end_sample_exclusive_ns: original.end_sample_exclusive_ns,
         witness_start_ns: original.witness_start_ns,
+        center_frequency_hz: segment.source.center_frequency_hz,
+        survey_candidates,
+        validated_wifi_packets: wifi,
+        validated_bluetooth_packets: bluetooth,
+        validated_ieee802154_frames: evidence
+            .ieee_nominal
+            .map(NominalReport::validated_frames)
+            .transpose()?,
         iq_sha256: &original.iq_sha256,
         sidecar_sha256: &original.sidecar_sha256,
         segment_receipt_sha256: &segment.receipt_sha256,

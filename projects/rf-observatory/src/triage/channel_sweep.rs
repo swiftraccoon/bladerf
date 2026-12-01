@@ -8,8 +8,8 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-use crate::dmr::{DEFAULT_RETAINED_FRAMES, MAX_RETAINED_FRAMES};
 use crate::dsp::Iq16;
+use crate::identify::{DEFAULT_RETAINED_FRAMES, MAX_RETAINED_FRAMES};
 use crate::private_output::publish_json_file;
 use crate::{
     MAX_CENTER_HZ, MAX_SAMPLES, MIN_CENTER_HZ, SAMPLE_RATE, ais, dect, dmr, halow, receiver, scm,
@@ -23,16 +23,6 @@ use super::replay::shared::{self, Request, StreamingTask, Task};
 use super::replay::{BudgetUnit, Work};
 
 const MAX_CHANNELS: usize = 32;
-const _: () = assert!(DEFAULT_RETAINED_FRAMES == dect::DEFAULT_RETAINED_FRAMES);
-const _: () = assert!(MAX_RETAINED_FRAMES == dect::MAX_RETAINED_FRAMES);
-const _: () = assert!(DEFAULT_RETAINED_FRAMES == halow::DEFAULT_RETAINED_FRAMES);
-const _: () = assert!(MAX_RETAINED_FRAMES == halow::MAX_RETAINED_FRAMES);
-const _: () = assert!(DEFAULT_RETAINED_FRAMES == scm::DEFAULT_RETAINED_FRAMES);
-const _: () = assert!(MAX_RETAINED_FRAMES == scm::MAX_RETAINED_FRAMES);
-const _: () = assert!(DEFAULT_RETAINED_FRAMES == ais::DEFAULT_RETAINED_FRAMES);
-const _: () = assert!(MAX_RETAINED_FRAMES == ais::MAX_RETAINED_FRAMES);
-const _: () = assert!(DEFAULT_RETAINED_FRAMES == uat::DEFAULT_RETAINED_FRAMES);
-const _: () = assert!(MAX_RETAINED_FRAMES == uat::MAX_RETAINED_FRAMES);
 
 /// Select explicit channels and bounded replay from a completed sweep.
 #[derive(Debug, clap::Args)]
@@ -49,9 +39,6 @@ pub(crate) struct Args {
 pub(crate) struct CaptureArgs {
     /// Directory containing a completed sweep or series receipt and its IQ.
     capture_directory: PathBuf,
-    /// Read the capture as a repeated sweep series.
-    #[arg(long)]
-    series: bool,
     /// Maximum original-rate IQ samples to replay per channel in each dwell.
     #[arg(long, default_value_t = MAX_SAMPLES, value_parser = clap::value_parser!(u64).range(1..=MAX_SAMPLES))]
     max_samples_per_dwell: u64,
@@ -67,7 +54,8 @@ pub(crate) struct CaptureArgs {
 }
 
 /// Decoder used for each explicit channel in a replay plan.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Protocol {
     Ais,
     Dmr,
@@ -79,6 +67,19 @@ pub(crate) enum Protocol {
 }
 
 impl Protocol {
+    /// Stable protocol key in combined replay and scorecard receipts.
+    pub(super) fn report_key(self) -> &'static str {
+        match self {
+            Self::Ais => "ais",
+            Self::Dmr => "dmr",
+            Self::Dect => "dect",
+            Self::Halow => "halow",
+            Self::Scm => "scm",
+            Self::ScmPlus => "scm_plus",
+            Self::Uat => "uat",
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Ais => "AIS",
@@ -91,7 +92,7 @@ impl Protocol {
         }
     }
 
-    fn operation(self) -> &'static str {
+    pub(super) fn operation(self) -> &'static str {
         match self {
             Self::Ais => "identify_ais_in_saved_sweeps",
             Self::Dmr => "identify_dmr_in_saved_sweeps",
@@ -604,29 +605,36 @@ pub(super) fn prepare<'a>(
 /// interruption or inability to publish a new report.
 pub(crate) fn identify(
     root: &Path,
+    kind: crate::identify::SweepKind,
     args: Args,
     protocol: Protocol,
     stop: &AtomicBool,
 ) -> Result<()> {
-    identify_channels(root, args.capture, protocol, &args.channel_hz, stop)
+    identify_channels(root, kind, args.capture, protocol, &args.channel_hz, stop)
 }
 
 /// Replay the fixed UAT channel across an admitted sweep or series.
 /// # Errors
 /// Rejects inconsistent captures, excessive replay work or failed output.
-pub(crate) fn identify_uat(root: &Path, args: CaptureArgs, stop: &AtomicBool) -> Result<()> {
-    identify_channels(root, args, Protocol::Uat, &[uat::CHANNEL_HZ], stop)
+pub(crate) fn identify_uat(
+    root: &Path,
+    kind: crate::identify::SweepKind,
+    args: CaptureArgs,
+    stop: &AtomicBool,
+) -> Result<()> {
+    identify_channels(root, kind, args, Protocol::Uat, &[uat::CHANNEL_HZ], stop)
 }
 
 fn identify_channels(
     root: &Path,
+    kind: crate::identify::SweepKind,
     args: CaptureArgs,
     protocol: Protocol,
     channel_hz: &[u64],
     stop: &AtomicBool,
 ) -> Result<()> {
     check_stop(stop)?;
-    let capture = CompletedCapture::open(&root.join(args.capture_directory), args.series)?;
+    let capture = CompletedCapture::open(&root.join(args.capture_directory), kind.is_series())?;
     let mut plan = prepare(
         &capture,
         protocol,

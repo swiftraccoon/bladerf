@@ -46,19 +46,11 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use nix::errno::Errno;
-#[cfg(unix)]
-use nix::sys::signal::{Signal, killpg};
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-#[cfg(unix)]
-use nix::unistd::Pid;
+use bladerf_worker_process::{ChildGroup, IoWorker, JoinError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -911,11 +903,6 @@ enum WorkerFailure {
     EndOfStream,
 }
 
-enum WorkerCompletion {
-    Completed,
-    Panicked,
-}
-
 #[cfg(test)]
 #[derive(Debug)]
 struct CleanupProbe {
@@ -1089,77 +1076,6 @@ fn adapter_worker(mut input: ChildStdin, mut output: ChildStdout, requests: Rece
     }
 }
 
-fn configure_private_process_group(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-
-        command.process_group(0);
-    }
-}
-
-fn missing_process(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(Errno::ESRCH as i32)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn signal_private_process_group(process_group: u32, diagnostics: &mut Vec<String>) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(process_group) = i32::try_from(process_group) else {
-            diagnostics.push("process-group identifier exceeds platform range".to_owned());
-            return false;
-        };
-        match killpg(Pid::from_raw(process_group), Signal::SIGKILL) {
-            Ok(()) | Err(Errno::ESRCH) => true,
-            Err(error) => {
-                diagnostics.push(format!("signal child process group: {error}"));
-                false
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (process_group, diagnostics);
-        true
-    }
-}
-
-fn kill_and_reap_leader(child: &mut Child, diagnostics: &mut Vec<String>) -> bool {
-    if let Err(error) = child.kill()
-        && !missing_process(&error)
-    {
-        diagnostics.push(format!("kill child directly: {error}"));
-        return false;
-    }
-    match child.wait() {
-        Ok(_) => true,
-        Err(error) => {
-            diagnostics.push(format!("reap child: {error}"));
-            false
-        }
-    }
-}
-
-fn force_reap(child: &mut Child, process_group: u32) -> Option<String> {
-    let mut diagnostics = Vec::new();
-    let _ = signal_private_process_group(process_group, &mut diagnostics);
-    let _ = kill_and_reap_leader(child, &mut diagnostics);
-    (!diagnostics.is_empty()).then(|| diagnostics.join("; "))
-}
-
 fn with_cleanup(primary: ClientError, cleanup: Option<String>) -> ClientError {
     match cleanup {
         Some(message) => ClientError::Cleanup {
@@ -1185,12 +1101,9 @@ fn with_cleanup(primary: ClientError, cleanup: Option<String>) -> ClientError {
 /// adapter. On Unix the fixture is placed in a private process group; terminal
 /// cleanup signals the group before directly killing and reaping its leader.
 pub struct FixtureClient {
-    child: Option<Child>,
+    child: ChildGroup,
     requests: Option<SyncSender<WorkerJob>>,
-    worker: Option<JoinHandle<()>>,
-    worker_completion: Option<Receiver<WorkerCompletion>>,
-    process_group: u32,
-    process_group_active: bool,
+    worker: IoWorker,
     #[cfg(test)]
     cleanup_probe: Option<SyncSender<CleanupProbe>>,
     timeout: Duration,
@@ -1249,52 +1162,36 @@ impl FixtureClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        configure_private_process_group(&mut command);
-        let mut child = command.spawn().map_err(ClientError::Spawn)?;
-        let process_group = child.id();
-        let Some(input) = child.stdin.take() else {
-            let cleanup = force_reap(&mut child, process_group);
+        let mut child = ChildGroup::spawn(&mut command).map_err(ClientError::Spawn)?;
+        let Some(input) = child.take_stdin() else {
+            let cleanup = child.terminate().err().map(|error| error.to_string());
             return Err(with_cleanup(
                 ClientError::MissingPipe { name: "stdin" },
                 cleanup,
             ));
         };
-        let Some(output) = child.stdout.take() else {
+        let Some(output) = child.take_stdout() else {
             drop(input);
-            let cleanup = force_reap(&mut child, process_group);
+            let cleanup = child.terminate().err().map(|error| error.to_string());
             return Err(with_cleanup(
                 ClientError::MissingPipe { name: "stdout" },
                 cleanup,
             ));
         };
         let (request_sender, request_receiver) = mpsc::sync_channel(1);
-        let (completion_sender, completion_receiver) = mpsc::sync_channel(1);
-        let worker = match thread::Builder::new()
-            .name("profile2-adapter-io".to_owned())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    adapter_worker(input, output, request_receiver);
-                }));
-                let completion = if result.is_ok() {
-                    WorkerCompletion::Completed
-                } else {
-                    WorkerCompletion::Panicked
-                };
-                let _ = completion_sender.try_send(completion);
-            }) {
+        let worker = match IoWorker::spawn("profile2-adapter-io", move || {
+            adapter_worker(input, output, request_receiver)
+        }) {
             Ok(worker) => worker,
             Err(error) => {
-                let cleanup = force_reap(&mut child, process_group);
+                let cleanup = child.terminate().err().map(|error| error.to_string());
                 return Err(with_cleanup(ClientError::WorkerSpawn(error), cleanup));
             }
         };
         Ok(Self {
-            child: Some(child),
+            child,
             requests: Some(request_sender),
-            worker: Some(worker),
-            worker_completion: Some(completion_receiver),
-            process_group,
-            process_group_active: true,
+            worker,
             #[cfg(test)]
             cleanup_probe: None,
             timeout: transaction_timeout,
@@ -1397,16 +1294,21 @@ impl FixtureClient {
         if !matches!(result, ValidatedResponse::Shutdown) {
             return self.unexpected_validated(request_id, "shutdown", result);
         }
-        let status = match self.wait_for_shutdown_leader(request_id, deadline) {
+        let status = match self.child.wait_until(deadline) {
             Ok(status) => status,
-            Err(error) => return self.fail(error),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return self.fail(ClientError::Timeout {
+                    request_id,
+                    timeout: self.timeout,
+                });
+            }
+            Err(error) => return self.fail(ClientError::Wait(error)),
         };
-        self.child.take();
         if !status.success() {
             return self.fail(ClientError::ChildExit { status });
         }
         self.requests.take();
-        if let Err(error) = self.finish_worker(request_id) {
+        if let Err(error) = self.finish_worker() {
             return self.fail(error);
         }
         self.terminal = true;
@@ -1512,137 +1414,15 @@ impl FixtureClient {
         })
     }
 
-    fn finish_worker(&mut self, request_id: u64) -> Result<(), ClientError> {
-        match (self.worker.is_some(), self.worker_completion.is_some()) {
-            (false, false) => Ok(()),
-            (true, true) => {
-                let completion = self
-                    .worker_completion
-                    .as_ref()
-                    .expect("worker completion presence checked")
-                    .recv_timeout(WORKER_COMPLETION_TIMEOUT);
-                match completion {
-                    Ok(WorkerCompletion::Completed) => {
-                        self.worker_completion.take();
-                        self.worker
-                            .take()
-                            .expect("worker presence checked")
-                            .join()
-                            .map_err(|_| ClientError::WorkerPanicked)
-                    }
-                    Ok(WorkerCompletion::Panicked) => {
-                        self.worker_completion.take();
-                        let _ = self.worker.take().expect("worker presence checked").join();
-                        Err(ClientError::WorkerPanicked)
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        Err(ClientError::WorkerCompletionTimeout {
-                            timeout: WORKER_COMPLETION_TIMEOUT,
-                        })
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        self.worker_completion.take();
-                        let _ = self.worker.take().expect("worker presence checked").join();
-                        Err(ClientError::WorkerStopped { request_id })
-                    }
-                }
-            }
-            _ => Err(ClientError::WorkerStopped { request_id }),
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-    fn wait_for_shutdown_leader(
-        &mut self,
-        request_id: u64,
-        deadline: Instant,
-    ) -> Result<ExitStatus, ClientError> {
-        let child = self.child.as_mut().ok_or(ClientError::Terminal)?;
-        let process = i32::try_from(child.id()).map_err(|_| ClientError::Protocol {
-            request_id,
-            message: "child process identifier exceeds platform range".to_owned(),
-        })?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            let observation = waitid(
-                Id::Pid(Pid::from_raw(process)),
-                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-            )
-            .map_err(|error| ClientError::Wait(io::Error::from_raw_os_error(error as i32)))?;
-            let observed = Instant::now();
-            if observed >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            match observation {
-                WaitStatus::StillAlive => {
-                    thread::sleep((deadline - observed).min(Duration::from_millis(2)));
-                }
-                WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
-                    let mut diagnostics = Vec::new();
-                    if self.process_group_active
-                        && signal_private_process_group(self.process_group, &mut diagnostics)
-                    {
-                        self.process_group_active = false;
-                    }
-                    if !diagnostics.is_empty() {
-                        return Err(ClientError::Wait(io::Error::other(diagnostics.join("; "))));
-                    }
-                    return child.wait().map_err(ClientError::Wait);
-                }
-                other => {
-                    return Err(ClientError::Protocol {
-                        request_id,
-                        message: format!("unexpected wait status {other:?}"),
-                    });
-                }
-            }
-        }
-    }
-
-    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-    fn wait_for_shutdown_leader(
-        &mut self,
-        request_id: u64,
-        deadline: Instant,
-    ) -> Result<ExitStatus, ClientError> {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            let status = self
-                .child
-                .as_mut()
-                .ok_or(ClientError::Terminal)?
-                .try_wait()
-                .map_err(ClientError::Wait)?;
-            if status.is_some() {
-                // The leader is reaped. Its group ID may now be reused.
-                self.process_group_active = false;
-                self.child.take();
-            }
-            let observed = Instant::now();
-            if observed >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            if let Some(status) = status {
-                return Ok(status);
-            }
-            thread::sleep((deadline - observed).min(Duration::from_millis(2)));
-        }
+    fn finish_worker(&mut self) -> Result<(), ClientError> {
+        self.worker
+            .finish(WORKER_COMPLETION_TIMEOUT)
+            .map_err(|error| match error {
+                JoinError::TimedOut => ClientError::WorkerCompletionTimeout {
+                    timeout: WORKER_COMPLETION_TIMEOUT,
+                },
+                JoinError::Panicked => ClientError::WorkerPanicked,
+            })
     }
 
     fn fail<T>(&mut self, primary: ClientError) -> Result<T, ClientError> {
@@ -1654,23 +1434,11 @@ impl FixtureClient {
         self.requests.take();
         let mut diagnostics = Vec::new();
         #[cfg(test)]
-        let group_signal_attempted = self.process_group_active;
-        if self.process_group_active {
-            if self.child.is_none() {
-                diagnostics.push("process-group cleanup has no leader handle".to_owned());
-            } else if signal_private_process_group(self.process_group, &mut diagnostics) {
-                self.process_group_active = false;
-            }
+        let group_signal_attempted = self.child.owns_group();
+        if let Err(error) = self.child.terminate() {
+            diagnostics.push(error.to_string());
         }
-        // Keep the leader unreaped while group signaling is unconfirmed. Its PID
-        // anchors the group identifier so a retry cannot target a reused ID.
-        if !self.process_group_active
-            && let Some(child) = self.child.as_mut()
-            && kill_and_reap_leader(child, &mut diagnostics)
-        {
-            self.child.take();
-        }
-        let worker_result = self.finish_worker(self.next_id);
+        let worker_result = self.finish_worker();
         if let Err(error) = &worker_result {
             diagnostics.push(error.to_string());
         }
@@ -1679,7 +1447,7 @@ impl FixtureClient {
         if let Some(probe) = self.cleanup_probe.take() {
             let _ = probe.try_send(CleanupProbe {
                 group_signal_attempted,
-                leader_reaped: self.child.is_none(),
+                leader_reaped: self.child.is_reaped(),
                 worker_wait_completed: worker_result.is_ok(),
                 diagnostic: diagnostic.clone(),
             });
@@ -1697,11 +1465,7 @@ impl FixtureClient {
 
 impl Drop for FixtureClient {
     fn drop(&mut self) {
-        if self.process_group_active
-            || self.child.is_some()
-            || self.worker.is_some()
-            || self.worker_completion.is_some()
-        {
+        if !self.child.is_reaped() || !self.worker.is_joined() {
             let _ = self.abort_and_reap();
         }
     }
@@ -2447,54 +2211,26 @@ mod tests {
         let started = Instant::now();
         for _ in 0..2 {
             assert!(matches!(
-                client.finish_worker(1),
+                client.finish_worker(),
                 Err(ClientError::WorkerCompletionTimeout {
                     timeout: WORKER_COMPLETION_TIMEOUT
                 })
             ));
-            assert!(client.worker.is_some());
-            assert!(client.worker_completion.is_some());
+            assert!(!client.worker.is_joined());
         }
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(client.abort_and_reap().is_none());
         assert_cleanup_completed(cleanup);
-        assert!(client.worker.is_none());
-        assert!(client.worker_completion.is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unconfirmed_process_group_keeps_the_unreaped_leader() {
-        let mut command = Command::new("sleep");
-        command.arg("30");
-        let mut client =
-            FixtureClient::spawn_unnegotiated(command, Duration::from_millis(250)).unwrap();
-        let leader = client.process_group;
-        client.process_group = u32::MAX;
-
-        let first = client.abort_and_reap();
-        let second = client.abort_and_reap();
-        let retained_leader = client.child.as_ref().map(Child::id);
-        let group_active = client.process_group_active;
-
-        // Restore the real group and clean up before asserting.
-        client.process_group = leader;
-        let final_cleanup = client.abort_and_reap();
-
-        assert!(first.is_some());
-        assert!(second.is_some());
-        assert_eq!(retained_leader, Some(leader));
-        assert!(group_active);
-        assert!(final_cleanup.is_none());
+        assert!(client.worker.is_joined());
     }
 
     #[cfg(unix)]
     #[test]
     fn leader_exit_with_inherited_pipe_descendant_is_bounded_and_group_cleaned() {
-        // This one-line shell is solely a POSIX fork/leader-exit topology
-        // harness: the production client and fixture remain Rust programs.
+        // POSIX shells redirect a background job's stdin to /dev/null by default.
+        // Hold the request pipe open across leader exit so Hello deterministically waits for a reply.
         let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30 &"]);
+        command.args(["-c", "exec 3<&0\nsleep 30 <&3 &"]);
         let mut client =
             FixtureClient::spawn_unnegotiated(command, Duration::from_millis(50)).unwrap();
         let cleanup = client.install_cleanup_probe();

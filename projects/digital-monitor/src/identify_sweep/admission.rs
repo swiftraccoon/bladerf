@@ -7,6 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+pub(super) use bladerf_sweep::SAMPLE_RATE_HZ;
+use bladerf_sweep::{MAX_TUNES_PER_PASS, RecordedVisit, RequestedSpectrum, SweepRequest};
 use serde::Deserialize;
 
 use crate::input::{self, SourceReport};
@@ -14,161 +16,36 @@ use crate::report::{read_typed_json_with_snapshot, same_file_identity};
 
 pub(super) use self::series::Batch;
 
-pub(super) const SAMPLE_RATE_HZ: u64 = 20_000_000;
-const MIN_CENTER_HZ: u64 = 70_000_000;
-const MAX_CENTER_HZ: u64 = 6_000_000_000;
-const MAX_DWELL_MS: u64 = 10_000;
-const MAX_TUNES_PER_PASS: usize = 500;
 const MAX_SWEEP_RECEIPT_BYTES: u64 = 64 * 1024 * 1024;
 const SWEEP_RECEIPT_NAME: &str = "sweep.json";
 const IQ_NAME: &str = "wideband.sc16q11";
 const SIDECAR_NAME: &str = "wideband.sc16q11.json";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
-struct Band {
-    lower_hz: u64,
-    upper_hz: u64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Tune {
-    pub(super) directory: String,
-    pub(super) requested_center_hz: u64,
-    pub(super) observed_center_hz: u64,
-    observed_bands: [Band; 2],
-    dwell_ms: Option<u64>,
-}
-
-impl Tune {
-    fn validate(&self, index: usize) -> Result<()> {
-        ensure!(
-            self.directory == format!("tune-{:04}", index + 1),
-            "unexpected sweep tune directory at index {index}"
-        );
-        ensure!(
-            (MIN_CENTER_HZ..=MAX_CENTER_HZ).contains(&self.requested_center_hz)
-                && self.observed_center_hz.abs_diff(self.requested_center_hz) <= 10,
-            "invalid requested or observed center at {}",
-            self.directory
-        );
-        let center = self.observed_center_hz;
-        let expected = [
-            Band {
-                lower_hz: center - 8_000_000,
-                upper_hz: center - 100_000,
-            },
-            Band {
-                lower_hz: center + 100_000,
-                upper_hz: center + 8_000_000,
-            },
-        ];
-        ensure!(
-            self.observed_bands == expected,
-            "invalid observed band geometry at {}",
-            self.directory
-        );
-        Ok(())
-    }
-
-    fn samples(&self, default_dwell_ms: u64) -> Result<u64> {
-        let dwell_ms = self.dwell_ms.unwrap_or(default_dwell_ms);
-        ensure!(
-            (1..=MAX_DWELL_MS).contains(&dwell_ms),
-            "invalid sweep dwell duration at {}",
-            self.directory
-        );
-        Ok(dwell_ms * (SAMPLE_RATE_HZ / 1_000))
-    }
-}
-
 #[derive(Deserialize)]
 pub(super) struct Receipt {
     schema_version: u32,
-    operation: String,
-    pub(super) lower_hz: u64,
-    pub(super) upper_hz: u64,
-    dwell_ms: u64,
+    #[serde(flatten)]
+    pub(super) request: SweepRequest,
+    pub(super) dwell_ms: u64,
     iq_bytes: u64,
     visit_centers_hz: Option<Vec<u64>>,
     #[serde(default)]
     check_continuity: bool,
-    pub(super) tunes: Vec<Tune>,
+    pub(super) tunes: Vec<RecordedVisit>,
 }
 
 impl Receipt {
-    fn validate(&self) -> Result<()> {
-        let targeted = self.is_targeted();
+    fn validate(&self) -> Result<RequestedSpectrum> {
         ensure!(
-            self.schema_version == 1 && (targeted || self.operation == "sequential_rf_sweep"),
+            self.schema_version == 1,
             "unsupported completed sweep receipt"
         );
-        let maximum_upper_hz = MAX_CENTER_HZ + u64::from(targeted);
-        ensure!(
-            (MIN_CENTER_HZ..self.upper_hz).contains(&self.lower_hz)
-                && self.upper_hz <= maximum_upper_hz,
-            "invalid requested sweep bounds"
-        );
-        ensure!(
-            (1..=MAX_TUNES_PER_PASS).contains(&self.tunes.len())
-                && (1..=MAX_DWELL_MS).contains(&self.dwell_ms),
-            "invalid sweep tune count or dwell duration"
-        );
-        if let Some(visits) = &self.visit_centers_hz {
-            ensure!(
-                self.tunes
-                    .iter()
-                    .map(|tune| tune.requested_center_hz)
-                    .eq(visits.iter().copied()),
-                "sweep visit order differs from the requested tune centers"
-            );
-        } else {
-            ensure!(
-                self.tunes.is_sorted_by(
-                    |left, right| left.requested_center_hz < right.requested_center_hz
-                ),
-                "sweep requested centers must be strictly increasing"
-            );
-        }
-        let mut iq_bytes = 0;
-        for (index, tune) in self.tunes.iter().enumerate() {
-            tune.validate(index)?;
-            iq_bytes += tune.samples(self.dwell_ms)? * 4;
-        }
-        ensure!(
-            self.iq_bytes == iq_bytes,
-            "sweep IQ bytes differ from the sum of its tune extents"
-        );
-        if targeted {
-            let centers = self.tunes.iter().map(|tune| tune.requested_center_hz);
-            ensure!(
-                centers.clone().min() == Some(self.lower_hz)
-                    && centers.max().map(|center| center + 1) == Some(self.upper_hz),
-                "targeted sweep bounds differ from the requested centers"
-            );
-            return Ok(());
-        }
-        let mut bands: Vec<_> = self
-            .tunes
-            .iter()
-            .flat_map(|tune| tune.observed_bands)
-            .collect();
-        bands.sort_unstable_by_key(|band| band.lower_hz);
-        let mut covered = self.lower_hz;
-        for band in bands {
-            if band.lower_hz > covered {
-                break;
-            }
-            covered = covered.max(band.upper_hz);
-        }
-        ensure!(
-            covered >= self.upper_hz,
-            "completed sweep receipt leaves a coverage gap"
-        );
-        Ok(())
-    }
-
-    pub(super) fn is_targeted(&self) -> bool {
-        self.operation == "targeted_rf_sweep"
+        Ok(self.request.admit_pass(
+            self.dwell_ms,
+            self.iq_bytes,
+            self.visit_centers_hz.as_deref(),
+            self.tunes.iter(),
+        )?)
     }
 
     /// Return the complete sample extent declared for one validated visit.
@@ -180,23 +57,12 @@ impl Receipt {
             .get(index)
             .context("unknown sweep tune index")?
             .samples(self.dwell_ms)
-    }
-
-    /// Check the requested scope of a validated receipt.
-    pub(super) fn includes_channel(&self, frequency_hz: u64) -> bool {
-        if self.is_targeted() {
-            self.tunes
-                .iter()
-                .any(|tune| tune.requested_center_hz == frequency_hz)
-        } else {
-            (self.lower_hz..self.upper_hz).contains(&frequency_hz)
-        }
+            .map_err(Into::into)
     }
 
     fn same_acquisition(&self, other: &Self) -> bool {
-        self.operation == other.operation
-            && self.lower_hz == other.lower_hz
-            && self.upper_hz == other.upper_hz
+        self.request == other.request
+            && (self.request.requested_bands.is_none() || self.dwell_ms == other.dwell_ms)
             && self
                 .tunes
                 .iter()
@@ -218,6 +84,7 @@ impl Receipt {
 pub(super) struct Sweep {
     root: PathBuf,
     pub(super) receipt: Receipt,
+    pub(super) spectrum: RequestedSpectrum,
     pub(super) sha256: String,
     root_stamp: Metadata,
     stamp: Metadata,
@@ -235,10 +102,11 @@ impl Sweep {
         let root_stamp = direct_directory(&root)?;
         let (receipt, sha256, stamp): (Receipt, _, _) =
             read_typed_json_with_snapshot(&root.join(SWEEP_RECEIPT_NAME), MAX_SWEEP_RECEIPT_BYTES)?;
-        receipt.validate()?;
+        let spectrum = receipt.validate()?;
         let sweep = Self {
             root,
             receipt,
+            spectrum,
             sha256,
             root_stamp,
             stamp,
@@ -352,33 +220,45 @@ fn verify_file(path: &Path, expected: &Metadata) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bladerf_sweep::{Band, CompletedOperation, MAX_CENTER_HZ, MAX_DWELL_MS};
 
-    fn receipt(operation: &str, lower_hz: u64, upper_hz: u64, centers: &[(u64, u64)]) -> Receipt {
+    fn receipt(
+        operation: CompletedOperation,
+        lower_hz: u64,
+        upper_hz: u64,
+        centers: &[(u64, u64)],
+    ) -> Receipt {
         let tunes = centers
             .iter()
             .enumerate()
-            .map(|(index, &(requested_center_hz, observed_center_hz))| Tune {
-                directory: format!("tune-{:04}", index + 1),
-                requested_center_hz,
-                observed_center_hz,
-                dwell_ms: None,
-                observed_bands: [
-                    Band {
-                        lower_hz: observed_center_hz - 8_000_000,
-                        upper_hz: observed_center_hz - 100_000,
-                    },
-                    Band {
-                        lower_hz: observed_center_hz + 100_000,
-                        upper_hz: observed_center_hz + 8_000_000,
-                    },
-                ],
-            })
+            .map(
+                |(index, &(requested_center_hz, observed_center_hz))| RecordedVisit {
+                    directory: format!("tune-{:04}", index + 1),
+                    requested_center_hz,
+                    observed_center_hz,
+                    dwell_ms: None,
+                    observed_bands: [
+                        Band {
+                            lower_hz: observed_center_hz - 8_000_000,
+                            upper_hz: observed_center_hz - 100_000,
+                        },
+                        Band {
+                            lower_hz: observed_center_hz + 100_000,
+                            upper_hz: observed_center_hz + 8_000_000,
+                        },
+                    ],
+                },
+            )
             .collect();
         Receipt {
             schema_version: 1,
-            operation: operation.to_owned(),
-            lower_hz,
-            upper_hz,
+            request: SweepRequest {
+                operation,
+                lower_hz,
+                upper_hz,
+                requested_bands: None,
+                requested_band_dwells: None,
+            },
             dwell_ms: 10,
             iq_bytes: 10 * (SAMPLE_RATE_HZ / 1_000) * 4 * centers.len() as u64,
             visit_centers_hz: None,
@@ -392,7 +272,7 @@ mod tests {
         let high = 927_000_000;
         let low = 902_000_000;
         let mut sweep = receipt(
-            "targeted_rf_sweep",
+            CompletedOperation::Targeted,
             low,
             high + 1,
             &[(high, high), (low, low), (high, high)],
@@ -400,9 +280,9 @@ mod tests {
         assert!(sweep.validate().is_err());
         sweep.visit_centers_hz = Some(vec![high, low, high]);
         sweep.validate().unwrap();
-        assert!(sweep.includes_channel(low));
-        assert!(sweep.includes_channel(high));
-        assert!(!sweep.includes_channel(low + 1));
+        assert!(sweep.validate().unwrap().includes(low));
+        assert!(sweep.validate().unwrap().includes(high));
+        assert!(!sweep.validate().unwrap().includes(low + 1));
         for visits in [vec![low, high, high], vec![high, low]] {
             sweep.visit_centers_hz = Some(visits);
             assert!(sweep.validate().is_err());
@@ -412,16 +292,21 @@ mod tests {
     #[test]
     fn targeted_receipt_admits_only_requested_centers_across_gaps() {
         let centers = [(902_000_000, 902_000_010), (927_000_000, 926_999_990)];
-        let mut sparse = receipt("targeted_rf_sweep", 902_000_000, 927_000_001, &centers);
+        let mut sparse = receipt(
+            CompletedOperation::Targeted,
+            902_000_000,
+            927_000_001,
+            &centers,
+        );
         sparse.validate().unwrap();
-        assert!(sparse.is_targeted());
-        assert!(sparse.includes_channel(902_000_000));
-        assert!(sparse.includes_channel(927_000_000));
-        assert!(!sparse.includes_channel(902_000_010));
-        assert!(!sparse.includes_channel(914_000_000));
-        assert!(!sparse.includes_channel(927_000_001));
+        assert!(sparse.request.operation == CompletedOperation::Targeted);
+        assert!(sparse.validate().unwrap().includes(902_000_000));
+        assert!(sparse.validate().unwrap().includes(927_000_000));
+        assert!(!sparse.validate().unwrap().includes(902_000_010));
+        assert!(!sparse.validate().unwrap().includes(914_000_000));
+        assert!(!sparse.validate().unwrap().includes(927_000_001));
 
-        sparse.operation = "sequential_rf_sweep".to_owned();
+        sparse.request.operation = CompletedOperation::Sequential;
         assert!(
             sparse
                 .validate()
@@ -434,42 +319,47 @@ mod tests {
     #[test]
     fn sequential_receipt_uses_a_half_open_requested_range() {
         let mut continuous = receipt(
-            "sequential_rf_sweep",
+            CompletedOperation::Sequential,
             900_000_000,
             906_000_000,
             &[(907_000_000, 907_000_000)],
         );
         continuous.validate().unwrap();
-        assert!(!continuous.is_targeted());
-        assert!(continuous.includes_channel(900_000_000));
-        assert!(continuous.includes_channel(905_999_999));
-        assert!(!continuous.includes_channel(906_000_000));
-        continuous.operation = "targeted_rf_sweep".to_owned();
+        assert!(continuous.request.operation == CompletedOperation::Sequential);
+        assert!(continuous.validate().unwrap().includes(900_000_000));
+        assert!(continuous.validate().unwrap().includes(905_999_999));
+        assert!(!continuous.validate().unwrap().includes(906_000_000));
+        continuous.request.operation = CompletedOperation::Targeted;
         assert!(continuous.validate().is_err());
     }
 
     #[test]
     fn targeted_boundary_has_an_exclusive_upper_hertz_beyond_the_rf_limit() {
         let mut edge = receipt(
-            "targeted_rf_sweep",
+            CompletedOperation::Targeted,
             MAX_CENTER_HZ,
             MAX_CENTER_HZ + 1,
             &[(MAX_CENTER_HZ, MAX_CENTER_HZ)],
         );
         edge.validate().unwrap();
-        assert!(edge.includes_channel(MAX_CENTER_HZ));
-        assert!(!edge.includes_channel(MAX_CENTER_HZ + 1));
-        edge.upper_hz += 1;
+        assert!(edge.validate().unwrap().includes(MAX_CENTER_HZ));
+        assert!(!edge.validate().unwrap().includes(MAX_CENTER_HZ + 1));
+        edge.request.upper_hz += 1;
         assert!(edge.validate().is_err());
-        edge.upper_hz -= 1;
-        edge.operation = "sequential_rf_sweep".to_owned();
+        edge.request.upper_hz -= 1;
+        edge.request.operation = CompletedOperation::Sequential;
         assert!(edge.validate().is_err());
     }
 
     #[test]
     fn receipt_sums_default_and_overridden_tune_extents() {
         let centers = [(902_000_000, 902_000_000), (927_000_000, 927_000_000)];
-        let mut sweep = receipt("targeted_rf_sweep", 902_000_000, 927_000_001, &centers);
+        let mut sweep = receipt(
+            CompletedOperation::Targeted,
+            902_000_000,
+            927_000_001,
+            &centers,
+        );
         sweep.tunes[1].dwell_ms = Some(1);
         assert!(sweep.validate().is_err());
         sweep.iq_bytes = 11 * (SAMPLE_RATE_HZ / 1_000) * 4;
@@ -491,7 +381,7 @@ mod tests {
     #[test]
     fn targeted_receipt_still_checks_byte_extent_and_each_observed_band() {
         let mut targeted = receipt(
-            "targeted_rf_sweep",
+            CompletedOperation::Targeted,
             902_000_000,
             902_000_001,
             &[(902_000_000, 902_000_000)],

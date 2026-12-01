@@ -22,11 +22,12 @@ const PEAK_RADIUS: usize = 16;
 const STARTS_PER_BLOCK: usize = FFT_SIZE - CORRELATION_DELAY - 2 * PEAK_RADIUS;
 const MAX_PEAKS: usize = 4_096;
 const MIN_SCORE: f32 = 0.14;
-// Signed offsets in 15 kHz subcarrier intervals.
-const CARRIER_OFFSETS: [f32; 3] = [-0.5, 0.0, 0.5];
+// Try zero first so an exact score tie favors the unshifted hypothesis.
+// Signed offsets are in 15 kHz subcarrier intervals.
+const CARRIER_OFFSETS: [f32; 3] = [0.0, -0.5, 0.5];
 
 type TemplateSpectra = [[Vec<Complex32>; CARRIER_OFFSETS.len()]; ROOTS.len()];
-type PeakRank = (u32, Reverse<usize>, Reverse<u8>);
+type PeakRank = (u32, Reverse<usize>, Reverse<u8>, Reverse<usize>);
 
 /// A candidate PSS at the first useful sample of the symbol.
 #[derive(Debug)]
@@ -35,6 +36,25 @@ pub(super) struct Peak {
     pub(super) identity: u8,
     /// Squared normalized correlation, between zero and one.
     pub(super) score: f32,
+    /// Coarse received carrier offset in signed subcarrier spacings.
+    pub(super) carrier_offset: f32,
+}
+
+/// Retained primary synchronization candidates and the excluded count.
+#[derive(Debug)]
+pub(super) struct Search {
+    pub(super) peaks: Vec<Peak>,
+    /// Candidates above the threshold excluded by the retention cap.
+    pub(super) omitted_peaks: usize,
+}
+
+impl Search {
+    fn empty() -> Self {
+        Self {
+            peaks: Vec::new(),
+            omitted_peaks: 0,
+        }
+    }
 }
 
 /// Return the PSS for N_ID^(2) in 0 through 2, with negative bins first.
@@ -110,6 +130,7 @@ pub(super) struct Searcher {
     product: Vec<Complex32>,
     weights: Vec<f32>,
     scores: Vec<f32>,
+    hypotheses: Vec<usize>,
     retained: BinaryHeap<Reverse<PeakRank>>,
 }
 
@@ -136,7 +157,8 @@ impl Searcher {
             product: vec![Complex32::default(); FFT_SIZE],
             weights: vec![0.0; FFT_SIZE],
             scores: vec![0.0; FFT_SIZE],
-            retained: BinaryHeap::new(),
+            hypotheses: vec![0; FFT_SIZE],
+            retained: BinaryHeap::with_capacity(MAX_PEAKS),
         }
     }
 
@@ -145,11 +167,13 @@ impl Searcher {
     /// Overlap-save correlation covers every complete symbol window. Competing
     /// carrier hypotheses share a timing peak for each identity. Repetition and
     /// SSS checks belong to the caller.
-    pub(super) fn search(&mut self, input: &[Complex32]) -> Vec<Peak> {
+    pub(super) fn search(&mut self, input: &[Complex32]) -> Search {
+        self.retained.clear();
         if input.len() < SYMBOL_SAMPLES {
-            return Vec::new();
+            return Search::empty();
         }
         let windows = input.len() - CORRELATION_DELAY;
+        let mut omitted_peaks = 0;
         let Self {
             fft,
             inverse,
@@ -159,6 +183,7 @@ impl Searcher {
             product,
             weights,
             scores,
+            hypotheses,
             retained,
         } = self;
         for core_start in (0..windows).step_by(STARTS_PER_BLOCK) {
@@ -170,25 +195,31 @@ impl Searcher {
             let count = block_end - block_start;
             let weights = &mut weights[..count];
             let scores = &mut scores[..count];
+            let hypotheses = &mut hypotheses[..count];
             normalization(block, weights);
             spectrum[..block.len()].copy_from_slice(block);
             spectrum[block.len()..].fill(Complex32::default());
             fft.process_with_scratch(spectrum, scratch);
             for (identity, kernels) in templates.iter().enumerate() {
                 scores.fill(0.0);
-                for kernel in kernels {
+                for (hypothesis, kernel) in kernels.iter().enumerate() {
                     for ((output, &signal), &matched) in
                         product.iter_mut().zip(spectrum.iter()).zip(kernel)
                     {
                         *output = signal * matched;
                     }
                     inverse.process_with_scratch(product, scratch);
-                    for ((score, &weight), match_value) in scores
+                    for (((score, winner), &weight), match_value) in scores
                         .iter_mut()
+                        .zip(hypotheses.iter_mut())
                         .zip(weights.iter())
                         .zip(&product[CORRELATION_DELAY..])
                     {
-                        *score = score.max(match_value.norm_sqr() * weight).min(1.0);
+                        let value = match_value.norm_sqr() * weight;
+                        if value.is_finite() && value.min(1.0) > *score {
+                            *score = value.min(1.0);
+                            *winner = hypothesis;
+                        }
                     }
                 }
                 for start in core_start..core_end {
@@ -199,27 +230,41 @@ impl Searcher {
                     }
                     // Positive finite f32 bit patterns sort in score order. Reverse
                     // the position to retain the earliest peak when scores tie.
-                    let rank = (score.to_bits(), Reverse(start), Reverse(identity as u8));
+                    let rank = (
+                        score.to_bits(),
+                        Reverse(start),
+                        Reverse(identity as u8),
+                        Reverse(hypotheses[index]),
+                    );
                     if retained.len() < MAX_PEAKS {
                         retained.push(Reverse(rank));
-                    } else if let Some(mut weakest) = retained.peek_mut()
-                        && rank > weakest.0
-                    {
-                        *weakest = Reverse(rank);
+                    } else {
+                        omitted_peaks += 1;
+                        if let Some(mut weakest) = retained.peek_mut()
+                            && rank > weakest.0
+                        {
+                            *weakest = Reverse(rank);
+                        }
                     }
                 }
             }
         }
         let mut peaks: Vec<_> = retained
             .drain()
-            .map(|Reverse((score, Reverse(start), Reverse(identity)))| Peak {
-                start,
-                identity,
-                score: f32::from_bits(score),
-            })
+            .map(
+                |Reverse((score, Reverse(start), Reverse(identity), Reverse(hypothesis)))| Peak {
+                    start,
+                    identity,
+                    score: f32::from_bits(score),
+                    carrier_offset: CARRIER_OFFSETS[hypothesis],
+                },
+            )
             .collect();
         peaks.sort_unstable_by_key(|peak| (peak.start, peak.identity));
-        peaks
+        Search {
+            peaks,
+            omitted_peaks,
+        }
     }
 }
 
@@ -261,12 +306,13 @@ mod tests {
     #[test]
     fn finds_each_identity_at_boundaries_with_normalized_carrier_tolerance() {
         let mut signal = noise(2 * STARTS_PER_BLOCK + SYMBOL_SAMPLES, 0.001);
+        // The last item is the expected winning half-subcarrier hypothesis.
         let placements = [
-            (0, 0, 25.0, -0.48, 0.5),
-            (STARTS_PER_BLOCK - 1, 1, 29.0, 0.02, 1.5),
-            (2 * STARTS_PER_BLOCK, 2, 34.0, 0.49, 0.8),
+            (0, 0, 25.0, -0.48, 0.5, -0.5),
+            (STARTS_PER_BLOCK - 1, 1, 29.0, 0.02, 1.5, 0.0),
+            (2 * STARTS_PER_BLOCK, 2, 34.0, 0.49, 0.8, 0.5),
         ];
-        for (start, _, root, carrier, gain) in placements {
+        for (start, _, root, carrier, gain, _) in placements {
             add_symbol(
                 &mut signal[start..start + SYMBOL_SAMPLES],
                 root,
@@ -275,30 +321,36 @@ mod tests {
             );
         }
         let mut searcher = Searcher::new();
-        let peaks = searcher.search(&signal);
-        for (start, identity, _, _, _) in placements {
-            let best = peaks
+        let found = searcher.search(&signal);
+        assert_eq!(found.omitted_peaks, 0);
+        for (start, identity, _, _, _, carrier_offset) in placements {
+            let best = found
+                .peaks
                 .iter()
                 .filter(|peak| peak.start.abs_diff(start) <= PEAK_RADIUS)
                 .max_by(|left, right| left.score.total_cmp(&right.score));
             assert!(
                 best.is_some_and(|peak| peak.start == start
                     && peak.identity == identity
-                    && peak.score > 0.99),
+                    && peak.score > 0.99
+                    && peak.carrier_offset == carrier_offset),
                 "expected root {identity} at sample {start}, found {best:?}"
             );
         }
         assert!(
             searcher
                 .search(&[Complex32::default(); SYMBOL_SAMPLES])
+                .peaks
                 .is_empty()
         );
         let repeated = searcher.search(&signal);
-        assert_eq!(peaks.len(), repeated.len());
-        for (first, second) in peaks.iter().zip(repeated) {
+        assert_eq!(found.peaks.len(), repeated.peaks.len());
+        assert_eq!(found.omitted_peaks, repeated.omitted_peaks);
+        for (first, second) in found.peaks.iter().zip(repeated.peaks) {
             assert_eq!(first.start, second.start);
             assert_eq!(first.identity, second.identity);
             assert_eq!(first.score.to_bits(), second.score.to_bits());
+            assert_eq!(first.carrier_offset, second.carrier_offset);
         }
     }
 
@@ -308,17 +360,38 @@ mod tests {
         assert!(
             searcher
                 .search(&[Complex32::default(); SYMBOL_SAMPLES - 1])
+                .peaks
                 .is_empty()
         );
         assert!(
             searcher
                 .search(&[Complex32::default(); FFT_SIZE])
+                .peaks
                 .is_empty()
         );
-        assert!(searcher.search(&noise(5 * FFT_SIZE, 0.25)).is_empty());
+        assert!(searcher.search(&noise(5 * FFT_SIZE, 0.25)).peaks.is_empty());
         let tone: Vec<_> = (0..5 * FFT_SIZE)
             .map(|index| Complex32::from_polar(1.0, TAU * index as f32 / 29.0))
             .collect();
-        assert!(searcher.search(&tone).is_empty());
+        let found = searcher.search(&tone);
+        assert!(found.peaks.is_empty());
+        assert_eq!(found.omitted_peaks, 0);
+    }
+
+    #[test]
+    fn reports_candidates_excluded_by_the_retention_cap() {
+        const SPACING: usize = 512;
+        let mut signal = noise(SPACING * (MAX_PEAKS + 3), 0.001);
+        for index in 0..MAX_PEAKS + 3 {
+            let start = index * SPACING;
+            add_symbol(&mut signal[start..start + SYMBOL_SAMPLES], 25.0, 0.0, 1.0);
+        }
+        let found = Searcher::new().search(&signal);
+        assert_eq!(found.peaks.len(), MAX_PEAKS);
+        // Correlation sidelobes add further above-threshold candidates, so the
+        // stable invariant is that real candidates were excluded, not a count
+        // tied to this synthetic waveform's sidelobe structure.
+        assert!(found.omitted_peaks >= 3);
+        assert!(found.peaks.iter().all(|peak| peak.score > 0.99));
     }
 }

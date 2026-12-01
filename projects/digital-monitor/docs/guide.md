@@ -73,11 +73,19 @@ target/release/digital-monitor watch-segments --center-mhz 2437 \
   up to 3,600 segments. It retains the latest N completed segments'
   evidence and checkpoints earlier verified counts, clock bounds and report
   hashes in `retired.json`. A cleanup failure stops the run and can leave
-  extra evidence.
+  extra evidence. The checkpoint counts expired segment clips and their bytes,
+  including how many clips were anchored to survey components or narrow candidates.
+  A separately saved epoch-level HE clip has its own receipt.
 - With bounded evidence retention, use `--until-finished` in place of
   `--segments`. Create an empty `finish` file in the output directory to
   finish at a verified boundary and drain decoders. Capture fails after 30
   seconds without a new segment.
+- An external archive consumer can add `--await-evidence-ack` to a continuous
+  run. After reading a segment’s release and committing its results, create an
+  empty regular file at `segments/NNNNNN/archive.ack`. The producer can release
+  IQ immediately. It retires decoder files in ordinal order after acknowledgement.
+  A slow consumer fills the bounded evidence window and can ultimately fill the raw
+  spool. On exit the remaining reports are available for a final archive pass.
 - `--recoverable-restarts N` allows N new epochs after overflow, receive
   timeout, timestamp gap or spool pressure, after verifying released IQ.
   The output contains `epochs/`, the final `session.json`, and the
@@ -86,10 +94,33 @@ target/release/digital-monitor watch-segments --center-mhz 2437 \
   that released fewer than 30 verified segments. An epoch reaching 30
   clears this streak. The total restart limit still applies.
 
+In each epoch’s `run.json`, `survey_candidates` totals detected components and independent
+narrow candidates across retained and retired segments. It also counts how
+many each survey report limit omitted. Several candidates can describe one
+transmission. `full_decode_dispositions` assigns each admitted segment to
+disabled, outside the decode limit, selection unfinished, selected but
+unstarted, attempted without completion, or completed. Direct decoders
+report their validated packet counts separately.
+
+For live counts, read each published `segments/NNNNNN/release.json`. Schema 2
+records the capture center, sample offset, survey candidate counts and validated
+packet totals for the decoders that ran. An omitted decoder count means it did
+not run on that segment. A receipt can precede IQ removal. To include retired
+segments, read the retained receipts first, then `retired.json`, and add only
+receipts whose one-based ordinal exceeds `retired_segments`. Schema 2 of
+`retired.json` counts Wi-Fi and BLE decoded segments independently.
+
+A finite watch publishes `receiver-released.json` after its native RX1 capture
+process exits successfully with its last segment published. The consumer can
+start another acquisition while the remaining segment workers finish.
+
 ### Direct decoding
 
 - `--decode-wifi-ble` decodes all surveyed segments during capture and binds
-  decoder receipts before spool release. `--blue-dragon PATH` selects a
+  decoder receipts before spool release. Use `--decode-wifi-ble=wifi` or
+  `--decode-wifi-ble=ble` to run one decoder independently. A single-lane
+  `direct.json` receipt uses schema 3 and includes the selected lane only.
+  `--blue-dragon PATH` selects a
   compatible prebuilt BLE decoder.
 - `--wifi-channel-center-mhz` accepts a center within 2 MHz of capture
   tuning. Shifts over 1 MHz use anti-wrap filtering. The receipt records
@@ -119,7 +150,7 @@ target/release/digital-monitor watch-segments --center-mhz 2437 \
 
 With an IQ spool, `--coded-sentinel-every 60 --coded-sentinel-decoder PATH`
 offers a low-priority replay every 60 release opportunities. The
-[selected Coded scan](../../bluetooth-monitor/docs/guide.md#selected-le-coded-scan)
+[selected Coded scan](../../bluetooth-monitor/docs/capture.md#selected-le-coded-scan)
 rotates through interior BLE data bins, carrying its cadence and rotation
 across receiver recovery epochs. It skips an opportunity when busy or when
 pending IQ exceeds one quarter of the spool slots, rounded up. Set
@@ -146,12 +177,12 @@ to 960 KiB outside the IQ spool. Receipts bind them to source sample ranges.
   clip fits.
 - `--retain-he-su-signal-clip` uses the same Wi-Fi context and requires a
   `wifi-monitor` build with
-  [HE20 header events](../../wifi-monitor/docs/guide.md#replay-event-sidecars).
+  [HE20 header events](../../wifi-monitor/docs/evidence.md#replay-event-sidecars).
   Counts follow header completion across overlap. Full HE clips use an
   available slot before HT and short-burst clips. The first complete HE
   clip in each epoch survives retirement in `first-he-su-clip/`.
   With `--wifi-he-decoder PATH`, a low-priority worker replays that archive
-  using the [pinned HE receiver](../../wifi-monitor/docs/guide.md#he20-single-user-payload-replay).
+  using the [pinned HE receiver](../../wifi-monitor/docs/replay.md#he20-single-user-payload-replay).
   `he-su-payload.json` records its status and `first-he-su-payload/` holds
   verified output after replay completes.
 - `--burst-band-hz LOWER:UPPER` measures relative power on a 51.2 µs grid.
@@ -217,11 +248,11 @@ or summary mismatch fails the attempt and preserves the session.
 Run schemas are 2 for sequential and 3 for overlapping single-center watches,
 4 for mixed-center watches, and 5 when the Coded shadow is enabled. All retain
 schema-14 metrics and source summary hashes before pruning. The aggregates
-cover [Wi-Fi packets](../../wifi-monitor/docs/guide.md#what-can-be-observed) and
-[rejections](../../wifi-monitor/docs/guide.md#outputs-and-failure-handling),
-[RF activity](../../rf-observatory/docs/guide.md#record-and-inspect-a-wideband-window),
+cover [Wi-Fi packets](../../wifi-monitor/docs/evidence.md#what-can-be-observed) and
+[rejections](../../wifi-monitor/docs/evidence.md#outputs-and-failure-handling),
+[RF activity](../../rf-observatory/docs/wideband.md#record-and-inspect-a-wideband-window),
 [IEEE 802.15.4 hypotheses](../../ieee802154-monitor/docs/guide.md#compare-carrier-offset-hypotheses),
-and [Bluetooth and waveform families](../../bluetooth-monitor/docs/guide.md#capture-and-inspect).
+and [Bluetooth and waveform families](../../bluetooth-monitor/docs/capture.md#capture-and-inspect).
 One waveform group can contribute to several frequency bins. IEEE totals count
 distinct decoder outputs, which can differ in completion position for the same
 physical frame. Compact metrics omit device serials, decoded identifiers,
@@ -311,7 +342,7 @@ Wi-Fi replay and FCS inspection, RF survey, IEEE 802.15.4 processing, and
 Bluetooth replay run concurrently. Burst-family classification uses the
 retained Bluetooth burst archive. See the
 [IEEE worker limits](#ieee-802154-resource-bounds) and
-[Bluetooth classifier guide](../../bluetooth-monitor/docs/guide.md#capture-and-inspect).
+[Bluetooth classifier guide](../../bluetooth-monitor/docs/capture.md#capture-and-inspect).
 The supervisor checks complete Bluetooth channelizer input accounting and
 revalidates input, sidecar and executable identities.
 
@@ -328,11 +359,11 @@ artifacts. Burst-family labels describe only retained, classified groups.
 The RF survey covers the central 16 MHz outside the ±100 kHz guard. IEEE
 802.15.4 decoding covers supported 2.4 GHz O-QPSK on channels 16–18.
 The default 2437 MHz capture excludes the Bluetooth primary advertising
-centers. See the [Wi-Fi PHY coverage](../../wifi-monitor/docs/guide.md#decoder-coverage).
+centers. See the [Wi-Fi PHY coverage](../../wifi-monitor/docs/evidence.md#decoder-coverage).
 
 ## Identify channels in a saved sweep
 
-Use the directory of a completed [RF observatory sweep](../../rf-observatory/docs/guide.md#sweep-a-frequency-range).
+Use the directory of a completed [RF observatory sweep](../../rf-observatory/docs/sweeps.md#sweep-a-frequency-range).
 Keep `sweep.json` schema 1 and the numbered tune directories with their IQ and
 acquisition sidecars together. Identification runs on the saved files without
 opening a radio.
@@ -346,16 +377,26 @@ The default search covers supported 2.4 and 5 GHz Wi-Fi channels and 2.4 GHz
 IEEE 802.15.4 channels 11–26. Choose one with `--protocol wifi` or
 `--protocol ieee802154`. Choose `--protocol bluetooth-le` for Bluetooth LE.
 Repeat `--protocol` to select any combination of the three. The command
-selects the nearest eligible readback per center. For an ordinary sweep, it
-considers all supported channel centers within the requested range. For a
-targeted sweep, it considers the exact requested centers.
+selects the nearest eligible readback per channel. An ordinary sweep searches
+channel centers inside its requested half-open range. Explicit center lists
+select only those centers and their corresponding visits. A band request
+selects channel centers inside each requested half-open interval. A visit must
+cover the whole containing band in one guarded span at the readback frequency
+for at least its requested duration. This allows band requests to use offset
+tunings.
 
 Add `--channel-scope eligible` to consider all supported channels that meet the
 decoder tuning limits, including neighboring channels in a targeted capture
-and channels outside an ordinary sweep's requested range. This scope reports
-eligible channels only and records `channel_scope`, `eligible_channel_count`, and
-`planned_decoder_attempt_count`. A report with both counts at zero means there
-was no eligible route for the selected protocols.
+and channels outside the original request. Preview and execution report the
+same `channel_scope`, `eligible_channel_count`, `planned_decoder_attempt_count`
+and `skipped_channel_visits`. The last field counts eligible channel/visit
+pairs omitted by nearest-visit selection. Use `--all-visits` for every eligible
+pair. Zero planned attempts means no decoder received a visit.
+
+Schema 2 reports carry `requested_spectrum` with kind `range`, `centers` or
+`bands`. Read those fields in place of the former top-level tuning bounds.
+A band entry records inclusive lower hertz, exclusive upper hertz and minimum
+dwell milliseconds.
 
 Wi-Fi allows an offset of up to 5 MHz, where spectral edges of the channel may
 fall outside the capture. IEEE 802.15.4 requires an offset below 8 MHz and uses
@@ -371,9 +412,9 @@ packet counts by frequency, source and replay digests, sample extent and any
 translation clipping. Each Bluetooth LE result binds that receipt by SHA-256.
 Temporary translated IQ is removed after replay.
 The Bluetooth replay retains packet-level Ruuvi RAWv2, BTHome v2, and Remote ID
-Basic ID fields when present. [Bluetooth packet fields](../../bluetooth-monitor/docs/guide.md#what-can-be-observed)
+Basic ID fields when present. [Bluetooth packet fields](../../bluetooth-monitor/docs/observations.md#what-can-be-observed)
 Wi-Fi replay retains Beacon Basic IDs in `decoded/packets.jsonl` inside its
-channel evidence directory. [Wi-Fi packet fields](../../wifi-monitor/docs/guide.md#capture-and-inspect)
+channel evidence directory. [Wi-Fi packet fields](../../wifi-monitor/docs/monitoring.md#capture-and-inspect)
 
 Use prebuilt decoders from the same checkout. Override their paths with
 `--wifi-monitor`, `--ieee802154-monitor`, `--ieee-worker`, `--bluetooth-monitor`,
@@ -427,8 +468,8 @@ target/release/digital-monitor plan-sweep-follow-up captures/observatory-sweep \
 
 Follow-up planning uses the requested channel scope.
 
-Use the plan with [RF observatory's targeted sweep](../../rf-observatory/docs/guide.md#capture-selected-centers)
-then replay the new capture with `identify-sweep`. Its schema-1
+Use the plan with [RF observatory's targeted sweep](../../rf-observatory/docs/sweeps.md#capture-selected-centers)
+then replay the new capture with `identify-sweep`. Its schema-2
 `identification.json` uses operation `identify_targeted_rf_sweep`. An empty
 `centers_hz` array means every selected channel has an eligible tune. A replay
 can still finish without validated frames when it has an eligible tune.

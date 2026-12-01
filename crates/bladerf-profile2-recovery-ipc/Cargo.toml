@@ -6,11 +6,15 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Bounded fresh-recovery protocol for the bladeRF RF-observatory profile-2 adapter"
 
+[lints]
+workspace = true
+
 [dependencies]
+bladerf-worker-process = { path = "../bladerf-worker-process" }
 serde = { features = ["derive"], version = "1" }
 serde_json = "1"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 nix = { default-features = false, features = ["process", "signal"], version = "0.31" }
 
 [dev-dependencies]

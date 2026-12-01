@@ -18,7 +18,7 @@ The tracked
 [`bladerf-rf-observatory-config-neutral-open.patch`](../../../patches/bladerf-rf-observatory-config-neutral-open.patch)
 provides that separately identifiable build path for pinned Nuand commit
 `fcf9423325ae49f5fdd2e5b52ab68bfc2576ad47`. Use the
-[guarded capture procedure](../../../projects/rf-observatory/docs/guide.md#guarded-profile-2-ram-capture)
+[guarded capture procedure](../../../projects/rf-observatory/docs/fpga-capture.md#guarded-profile-2-ram-capture)
 for USB, image-transition, RF and Wishbone qualification on hardware.
 
 The CPU-only x86-64 Linux library preflight requires an explicit file and its

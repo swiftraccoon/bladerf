@@ -26,9 +26,9 @@ pub(crate) const FFT: usize = 8192;
 const POWER_FLOOR: f64 = 1e-24;
 pub(crate) const CELL_WIDTH_HZ: f64 = 100_000.0;
 /// Extent of the inner activity grid on each side of the tuning center.
-pub(crate) const USABLE_HALF_SPAN_HZ: f64 = 8_000_000.0;
+pub(crate) const USABLE_HALF_SPAN_HZ: f64 = bladerf_sweep::USABLE_HALF_SPAN_HZ as f64;
 /// Half-width of the center region excluded from activity inference.
-pub(crate) const CENTER_GUARD_HZ: f64 = 100_000.0;
+pub(crate) const CENTER_GUARD_HZ: f64 = bladerf_sweep::CENTER_GUARD_HZ as f64;
 const CANDIDATE_HALF_WIDTH_HZ: f64 = 80_000.0;
 const ACTIVITY_THRESHOLD_DB: f64 = 6.0;
 const CELL_COUNT: usize = EventBand::Inner.cell_count();

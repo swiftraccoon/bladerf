@@ -12,11 +12,12 @@ const DOWNLINK_RESOURCE_BLOCKS: [u8; 6] = [6, 15, 25, 50, 75, 100];
 
 /// Cell configuration and timing carried by one ordinary LTE MIB.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub(super) struct Mib {
+pub(in crate::lte) struct Mib {
     downlink_resource_blocks: u8,
     phich: Phich,
     system_frame_number: u16,
     scheduling_info_sib1_br: u8,
+    sib1_br_scheduled: bool,
     system_info_unchanged_br: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     earfcn_lsb: Option<u8>,
@@ -24,8 +25,26 @@ pub(super) struct Mib {
 
 impl Mib {
     /// Return the ten-bit frame number of this PBCH observation.
-    pub(super) fn system_frame_number(&self) -> u16 {
+    pub(in crate::lte) fn system_frame_number(&self) -> u16 {
         self.system_frame_number
+    }
+
+    pub(in crate::lte) fn downlink_resource_blocks(&self) -> u8 {
+        self.downlink_resource_blocks
+    }
+
+    /// PHICH resource index in MIB order: 1/6, 1/2, 1, 2.
+    pub(in crate::lte) fn phich_resource_index(&self) -> u8 {
+        match self.phich.resource {
+            PhichResource::OneSixth => 0,
+            PhichResource::Half => 1,
+            PhichResource::One => 2,
+            PhichResource::Two => 3,
+        }
+    }
+
+    pub(in crate::lte) fn phich_extended_duration(&self) -> bool {
+        self.phich.duration == PhichDuration::Extended
     }
 
     /// Compare bandwidth and PHICH settings between two observations.
@@ -85,12 +104,15 @@ pub(super) fn decode(bits: [u8; 24], phase: usize) -> Option<Mib> {
     let system_frame_number = (u16::from(read_bits(&bits[6..14])) << 2) | phase as u16;
 
     // Releases 13, 15 and 17 assigned these positions from the original
-    // ten spare bits. Ignore the remaining spare bits in either CHOICE.
+    // ten spare bits. A zero scheduling index means SIB1-BR is not scheduled.
+    // Ignore the remaining spare bits in either CHOICE.
+    let scheduling_info_sib1_br = read_bits(&bits[14..19]);
     Some(Mib {
         downlink_resource_blocks,
         phich: Phich { duration, resource },
         system_frame_number,
-        scheduling_info_sib1_br: read_bits(&bits[14..19]),
+        scheduling_info_sib1_br,
+        sib1_br_scheduled: scheduling_info_sib1_br != 0,
         system_info_unchanged_br: bits[19] == 1,
         earfcn_lsb: (bits[20] == 1).then(|| read_bits(&bits[21..23])),
     })
@@ -122,6 +144,7 @@ mod tests {
                 "phich": {"duration": "extended", "resource": "half"},
                 "system_frame_number": 686,
                 "scheduling_info_sib1_br": 18,
+                "sib1_br_scheduled": true,
                 "system_info_unchanged_br": true,
                 "earfcn_lsb": 2,
             })
@@ -133,6 +156,7 @@ mod tests {
         // Legacy MIB with 50 RBs, normal PHICH, Ng = 1, and SFN high byte 255.
         let bytes = [0x6b, 0xfc, 0x00];
         let first = decode(bits(bytes), 0).unwrap();
+        assert!(!first.sib1_br_scheduled);
         for phase in 0..4 {
             let frame = decode(bits(bytes), phase).unwrap();
             assert_eq!(usize::from(frame.system_frame_number()), 1020 + phase);

@@ -101,10 +101,21 @@ impl<'a> BoundaryDecode<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum Lanes {
+    Both,
+    Wifi,
+    Ble,
+}
+
+struct BluetoothPrograms {
+    monitor: process::ProgramProvenance,
+    decoder: process::ProgramProvenance,
+}
+
 pub(super) struct DirectPlan {
-    wifi: process::ProgramProvenance,
-    bluetooth: process::ProgramProvenance,
-    blue_dragon: process::ProgramProvenance,
+    wifi: Option<process::ProgramProvenance>,
+    bluetooth: Option<BluetoothPrograms>,
     wifi_options: WifiReplayOptions,
     track_wifi_ht_modes: bool,
 }
@@ -113,8 +124,10 @@ pub(super) struct DirectPlan {
 pub(super) struct DirectReport {
     #[serde(rename = "receipt_sha256")]
     receipt: EvidenceFile,
-    wifi: LaneEvidence,
-    bluetooth: LaneEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wifi: Option<LaneEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bluetooth: Option<LaneEvidence>,
     #[serde(skip)]
     packet_starts_are_global: bool,
     #[serde(skip)]
@@ -127,7 +140,7 @@ impl DirectReport {
     }
 
     pub(super) fn wifi_gain_clipped_components(&self) -> Option<u64> {
-        self.wifi.wifi_gain_clipped_components()
+        self.wifi.as_ref()?.wifi_gain_clipped_components()
     }
 
     /// Return observed HT preamble starts on the stream grid and their source hash.
@@ -135,11 +148,12 @@ impl DirectReport {
         let offset = self.sample_offset(physical_start);
         let starts = self
             .wifi
+            .as_ref()?
             .wifi_ht_preambles()?
             .iter()
             .map(|sample| offset + sample)
             .collect();
-        Some((starts, self.wifi.wifi_ht_signal_sha256()?))
+        Some((starts, self.wifi.as_ref()?.wifi_ht_signal_sha256()?))
     }
 
     /// Return observed HE20 SU preamble starts on the stream grid and their source hash.
@@ -147,6 +161,7 @@ impl DirectReport {
         let offset = self.sample_offset(physical_start);
         let starts = self
             .wifi
+            .as_ref()?
             .wifi_he_su_preambles()?
             .iter()
             .map(|sample| offset + sample)
@@ -155,19 +170,20 @@ impl DirectReport {
     }
 
     pub(super) fn wifi_he_su_signal_sha256(&self) -> Option<&str> {
-        self.wifi.wifi_he_su_signal_sha256()
+        self.wifi.as_ref()?.wifi_he_su_signal_sha256()
     }
 
     pub(super) fn wifi_he_su_header_count(&self) -> Option<u64> {
         self.wifi
+            .as_ref()?
             .wifi_he_su_owned_events()
             .map(|count| count as u64)
     }
 
-    pub(super) fn validated_packets(&self) -> (usize, usize) {
+    pub(super) fn validated_packets(&self) -> (Option<usize>, Option<usize>) {
         (
-            self.wifi.validated_packets(),
-            self.bluetooth.validated_packets(),
+            self.wifi.as_ref().map(LaneEvidence::validated_packets),
+            self.bluetooth.as_ref().map(LaneEvidence::validated_packets),
         )
     }
 
@@ -184,9 +200,9 @@ impl DirectReport {
         let offset = self.sample_offset(physical_start);
         let mut starts: Vec<_> = self
             .wifi
-            .packet_starts()
             .iter()
-            .chain(self.bluetooth.packet_starts())
+            .chain(&self.bluetooth)
+            .flat_map(LaneEvidence::packet_starts)
             .map(|sample| offset + sample)
             .collect();
         starts.sort_unstable();
@@ -196,7 +212,7 @@ impl DirectReport {
     /// Return the union of observed Wi-Fi frame spans on the stream sample grid.
     pub(super) fn wifi_frame_spans(&self, physical_start: u64) -> Option<Vec<Range<u64>>> {
         let offset = self.sample_offset(physical_start);
-        let spans = self.wifi.wifi_frame_spans()?;
+        let spans = self.wifi.as_ref()?.wifi_frame_spans()?;
         let mut spans: Vec<_> = spans
             .iter()
             .map(|span| (offset + span.start)..(offset + span.end))
@@ -222,11 +238,13 @@ impl DirectReport {
     /// Recheck decoder evidence after the original IQ can have been removed.
     pub(super) fn verify(&self) -> Result<()> {
         self.receipt.verify()?;
-        self.wifi.verify()?;
+        for lane in self.wifi.iter().chain(&self.bluetooth) {
+            lane.verify()?;
+        }
         if let Some((_, file)) = &self.wifi_ht_modes {
             file.verify()?;
         }
-        self.bluetooth.verify()
+        Ok(())
     }
 }
 
@@ -247,41 +265,60 @@ struct Receipt<'a> {
     wifi_tuning: Option<WifiTuning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wifi_ht_modes_sha256: Option<&'a str>,
-    wifi: &'a LaneEvidence,
-    bluetooth: &'a LaneEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wifi: Option<&'a LaneEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bluetooth: Option<&'a LaneEvidence>,
 }
 
 pub(super) fn prepare(
+    lanes: Lanes,
     wifi_monitor: &Path,
     bluetooth_monitor: &Path,
     blue_dragon: Option<&Path>,
     wifi_options: WifiReplayOptions,
     track_wifi_ht_modes: bool,
 ) -> Result<DirectPlan> {
-    let default_decoder;
-    let decoder_path = if let Some(path) = blue_dragon {
-        path
-    } else {
-        let directory = std::env::current_dir()?;
-        let workspace = directory
-            .ancestors()
-            .find(|path| path.join("Cargo.toml").is_file() && path.join("repos").is_dir())
-            .context("workspace for the Blue Dragon build was not found")?;
-        default_decoder = workspace.join("build/blue-dragon/release/blue-dragon");
-        &default_decoder
-    };
     Ok(DirectPlan {
-        wifi: process::resolve_program(Protocol::Wifi.program(), wifi_monitor)?,
-        bluetooth: process::resolve_program(Protocol::Bluetooth.program(), bluetooth_monitor)?,
-        blue_dragon: process::resolve_program("blue-dragon", decoder_path)?,
+        wifi: (lanes != Lanes::Ble)
+            .then(|| process::resolve_program(Protocol::Wifi.program(), wifi_monitor))
+            .transpose()?,
+        bluetooth: (lanes != Lanes::Wifi)
+            .then(|| BluetoothPrograms::prepare(bluetooth_monitor, blue_dragon))
+            .transpose()?,
         wifi_options,
         track_wifi_ht_modes,
     })
 }
 
+impl BluetoothPrograms {
+    fn prepare(monitor: &Path, decoder: Option<&Path>) -> Result<Self> {
+        let default_decoder;
+        let decoder_path = if let Some(path) = decoder {
+            path
+        } else {
+            let directory = std::env::current_dir()?;
+            let workspace = directory
+                .ancestors()
+                .find(|path| path.join("Cargo.toml").is_file() && path.join("repos").is_dir())
+                .context("workspace for the Blue Dragon build was not found")?;
+            default_decoder = workspace.join("build/blue-dragon/release/blue-dragon");
+            &default_decoder
+        };
+        Ok(Self {
+            monitor: process::resolve_program(Protocol::Bluetooth.program(), monitor)?,
+            decoder: process::resolve_program("blue-dragon", decoder_path)?,
+        })
+    }
+}
+
 impl DirectPlan {
     fn check_programs(&self) -> Result<()> {
-        for program in [&self.wifi, &self.bluetooth, &self.blue_dragon] {
+        for program in self.wifi.iter().chain(
+            self.bluetooth
+                .iter()
+                .flat_map(|pair| [&pair.monitor, &pair.decoder]),
+        ) {
             ensure!(
                 process::resolve_program(program.name, &program.path)? == *program,
                 "{} executable changed during rolling decode",
@@ -291,7 +328,57 @@ impl DirectPlan {
         Ok(())
     }
 
-    /// Join both offline lanes before publishing a no-replace evidence receipt.
+    fn run_lanes(
+        &self,
+        decoded: &SourceReport,
+        ownership: Option<SampleOwnership>,
+        output: &Path,
+        stop: &AtomicBool,
+    ) -> Result<(Option<LaneEvidence>, Option<LaneEvidence>)> {
+        let run_wifi = |monitor| {
+            replay::run_full(
+                monitor,
+                ReplayLane::Wifi(self.wifi_options),
+                decoded,
+                ownership,
+                &output.join("wifi"),
+                stop,
+            )
+            .context("rolling Wi-Fi decode")
+        };
+        let run_ble = |pair: &BluetoothPrograms| {
+            replay::run_full(
+                &pair.monitor,
+                ReplayLane::Bluetooth {
+                    decoder: &pair.decoder,
+                },
+                decoded,
+                ownership,
+                &output.join("bluetooth"),
+                stop,
+            )
+            .context("rolling Bluetooth decode")
+        };
+        match (&self.wifi, &self.bluetooth) {
+            (Some(wifi), Some(ble)) => thread::scope(|scope| {
+                let worker = thread::Builder::new()
+                    .name("rolling-wifi-decode".into())
+                    .spawn_scoped(scope, || run_wifi(wifi))
+                    .context("start rolling Wi-Fi decoder supervisor")?;
+                let bluetooth = run_ble(ble);
+                let wifi = worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("rolling Wi-Fi decoder supervisor panicked"))??;
+                Ok((Some(wifi), Some(bluetooth?)))
+            }),
+            (wifi, ble) => Ok((
+                wifi.as_ref().map(run_wifi).transpose()?,
+                ble.as_ref().map(run_ble).transpose()?,
+            )),
+        }
+    }
+
+    /// Join selected offline lanes before publishing a no-replace evidence receipt.
     /// A failed lane leaves partial artifacts and cannot authorize IQ release.
     pub(super) fn run<'a>(
         &self,
@@ -325,38 +412,7 @@ impl DirectPlan {
             .unwrap_or(source);
         self.check_programs()?;
         report::private_directory(output)?;
-        let (wifi, bluetooth) = thread::scope(|scope| {
-            let wifi = thread::Builder::new()
-                .name("rolling-wifi-decode".into())
-                .spawn_scoped(scope, || {
-                    replay::run_full(
-                        &self.wifi,
-                        ReplayLane::Wifi(self.wifi_options),
-                        decoded,
-                        ownership,
-                        &output.join("wifi"),
-                        stop,
-                    )
-                })
-                .context("start rolling Wi-Fi decoder supervisor")?;
-            let bluetooth = replay::run_full(
-                &self.bluetooth,
-                ReplayLane::Bluetooth {
-                    decoder: &self.blue_dragon,
-                },
-                decoded,
-                ownership,
-                &output.join("bluetooth"),
-                stop,
-            );
-            let wifi = wifi
-                .join()
-                .map_err(|_| anyhow::anyhow!("rolling Wi-Fi decoder supervisor panicked"))?;
-            Ok::<_, anyhow::Error>((
-                wifi.context("rolling Wi-Fi decode")?,
-                bluetooth.context("rolling Bluetooth decode")?,
-            ))
-        })?;
+        let (wifi, bluetooth) = self.run_lanes(decoded, ownership, output, stop)?;
         self.check_programs()?;
         verify_input()?;
         ensure!(
@@ -364,6 +420,9 @@ impl DirectPlan {
             "rolling direct decode interrupted"
         );
         let wifi_ht_modes = if self.track_wifi_ht_modes {
+            let wifi = wifi
+                .as_ref()
+                .context("HT mode counting requires Wi-Fi replay")?;
             let observations = wifi
                 .wifi_ht_observations(ownership)?
                 .context("HT mode counting requires verified headers and frame spans")?;
@@ -383,7 +442,13 @@ impl DirectPlan {
             None
         };
         let manifest = Receipt {
-            schema_version: if coverage.is_some() { 2 } else { 1 },
+            schema_version: if wifi.is_none() || bluetooth.is_none() {
+                3
+            } else if coverage.is_some() {
+                2
+            } else {
+                1
+            },
             operation: "rolling_direct_decode",
             source_format: source.format,
             center_frequency_hz: source.center_frequency_hz,
@@ -395,8 +460,8 @@ impl DirectPlan {
             coverage,
             wifi_tuning: self.wifi_options.tuning,
             wifi_ht_modes_sha256: wifi_ht_modes.as_ref().map(|(_, file)| file.sha256.as_str()),
-            wifi: &wifi,
-            bluetooth: &bluetooth,
+            wifi: wifi.as_ref(),
+            bluetooth: bluetooth.as_ref(),
         };
         report::publish_json(output, RECEIPT_NAME, &manifest)?;
         let parent = output
@@ -434,6 +499,7 @@ fn explicit_blue_dragon_is_pinned_and_rechecked() {
     }
 
     let plan = prepare(
+        Lanes::Both,
         &monitor,
         &monitor,
         Some(&decoder),
@@ -441,7 +507,10 @@ fn explicit_blue_dragon_is_pinned_and_rechecked() {
         false,
     )
     .unwrap();
-    assert_eq!(plan.blue_dragon.path, decoder.canonicalize().unwrap());
+    assert_eq!(
+        plan.bluetooth.as_ref().unwrap().decoder.path,
+        decoder.canonicalize().unwrap()
+    );
     plan.check_programs().unwrap();
     fs::write(decoder, b"modified").unwrap();
     assert!(plan.check_programs().is_err());
@@ -487,4 +556,30 @@ fn first_boundary_receipt_keeps_full_decode_extent_and_checked_ownership() {
         ..boundary
     };
     assert!(boundary.coverage(&source).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn single_lane_requires_only_its_own_executables() -> Result<()> {
+    let missing = Path::new("/unused-unselected-monitor");
+    let exe = std::env::current_exe()?;
+    let wifi = prepare(
+        Lanes::Wifi,
+        &exe,
+        missing,
+        None,
+        WifiReplayOptions::default(),
+        false,
+    )?;
+    assert!(wifi.wifi.is_some() && wifi.bluetooth.is_none());
+    let ble = prepare(
+        Lanes::Ble,
+        missing,
+        &exe,
+        Some(&exe),
+        WifiReplayOptions::default(),
+        false,
+    )?;
+    assert!(ble.wifi.is_none() && ble.bluetooth.is_some());
+    Ok(())
 }

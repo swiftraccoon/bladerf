@@ -234,7 +234,8 @@ fn scheduled_sweep_keeps_nearest_default_and_replays_each_requested_visit() {
         }),
     )
     .unwrap();
-    assert!(report.get("all_visits").is_none());
+    assert_eq!(report["all_visits"], false);
+    assert_eq!(report["skipped_channel_visits"], 1);
     assert_eq!(report["results"].as_array().unwrap().len(), 1);
     assert_eq!(report["results"][0]["tune"], "tune-0001");
     assert_eq!(report["results"][0]["evidence_directory"], "wifi-2437mhz");
@@ -463,7 +464,7 @@ fn targeted_sweep_identifies_only_the_requested_centers() {
     let report: Value = serde_json::from_reader(file).unwrap();
     assert_eq!(report["operation"], "identify_targeted_rf_sweep");
     assert_eq!(report["overall_state"], "failed");
-    assert!(report.get("channel_scope").is_none());
+    assert_eq!(report["channel_scope"], "requested");
     let results = report["results"].as_array().unwrap();
     assert_eq!(results.len(), centers_hz.len());
     for (index, (result, center_hz)) in results.iter().zip(centers_hz).enumerate() {
@@ -546,7 +547,7 @@ fn no_eligible_tune_is_reported_without_resolving_a_decoder() {
     );
     let receipt = fs::read(test.path().join("identification/identification.json")).unwrap();
     let receipt: Value = serde_json::from_slice(&receipt).unwrap();
-    assert_eq!(receipt["schema_version"], 1);
+    assert_eq!(receipt["schema_version"], 2);
     assert_eq!(receipt["operation"], "identify_saved_sweep");
     assert_eq!(receipt["overall_state"], "complete");
     assert_eq!(receipt["programs"], json!([]));
@@ -656,4 +657,77 @@ fn bluetooth_channels_share_one_tune_attempt_and_failure_evidence() {
             .join("logs/decode.stderr.log")
             .is_file()
     );
+}
+
+#[test]
+fn targeted_band_routes_offset_channel_on_the_same_tune_in_preview_and_execution() {
+    let test = tempfile::tempdir().unwrap();
+    let source = test.path().join("sweep");
+    let center = 2_400_950_000;
+    saved_targeted_sweep(&source, &[center]);
+    let receipt_file = source.join("sweep.json");
+    let mut receipt: Value = serde_json::from_reader(File::open(&receipt_file).unwrap()).unwrap();
+    // The capture planner offsets this band from DC. Exact LO matching would skip channel 11.
+    receipt["requested_bands"] =
+        json!([{"lower_hz": 2_404_000_000u64, "upper_hz": 2_406_000_000u64}]);
+    write_json(&receipt_file, &receipt);
+    let identify = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_digital-monitor"));
+        command.current_dir(test.path()).args([
+            "identify-sweep",
+            "sweep",
+            "--protocol",
+            "ieee802154",
+        ]);
+        command
+    };
+
+    let preview = identify().arg("--plan-only").output().unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["schema_version"], 2);
+    assert_eq!(preview["requested_spectrum"]["kind"], "bands");
+    assert_eq!(
+        preview["requested_spectrum"]["bands"][0]["minimum_dwell_ms"],
+        1
+    );
+    assert_eq!(preview["planned_decoder_attempt_count"], 1);
+    assert_eq!(preview["skipped_channel_visits"], 0);
+    assert_eq!(preview["admitted_iq_samples"], 20_000);
+    assert_eq!(preview["routes"][0]["channel"]["channel_number"], 11);
+    assert_eq!(
+        preview["routes"][0]["channel"]["frequency_hz"],
+        2_405_000_000u64
+    );
+    assert_eq!(preview["routes"][0]["tune"], "tune-0001");
+
+    let execute = identify()
+        .args([
+            "--ieee802154-monitor",
+            "/bin/false",
+            "--ieee-worker",
+            "/bin/false",
+            "--output",
+            "evidence",
+        ])
+        .output()
+        .unwrap();
+    // An injected channelizer failure lets the test observe which route actually ran.
+    assert!(!execute.status.success());
+    let result = File::open(test.path().join("evidence/identification.json"))
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&execute.stderr)));
+    let result: Value = serde_json::from_reader(result).unwrap();
+    assert_eq!(result["schema_version"], 2);
+    assert_eq!(result["planned_decoder_attempt_count"], 1);
+    assert_eq!(result["requested_spectrum"], preview["requested_spectrum"]);
+    assert_eq!(
+        result["results"][0]["channel"],
+        preview["routes"][0]["channel"]
+    );
+    assert_eq!(result["results"][0]["tune"], preview["routes"][0]["tune"]);
+    assert_eq!(result["results"][0]["state"], "failed");
 }

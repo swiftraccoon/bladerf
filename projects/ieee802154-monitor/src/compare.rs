@@ -6,50 +6,21 @@
 //! the same IEEE 802.15.4 channel and rates before records are compared.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io::{BufWriter, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
+pub(super) use crate::archive::Limits;
+use crate::archive::{
+    ArchiveReader, CHANNEL_SAMPLE_RATE_HZ, FILE_HEADER_LEN, FcsStatus, IO_BUFFER_BYTES,
+    MAX_INPUT_BYTES, MAX_RECORDS, RECOVERED_CHIP_RATE_HZ, checked_add,
+};
+#[cfg(test)]
+use crate::archive::{FILE_MAGIC, RECORD_HEADER_LEN, RECORD_MAGIC, VERSION};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
-const FILE_MAGIC: &[u8; 8] = b"I154RAW\0";
-const RECORD_MAGIC: &[u8; 4] = b"PSDU";
-const VERSION: u16 = 1;
-const FILE_HEADER_LEN: usize = 24;
-const RECORD_HEADER_LEN: usize = 20;
-const CHANNEL_SAMPLE_RATE_HZ: u32 = 4_000_000;
-const RECOVERED_CHIP_RATE_HZ: u32 = 2_000_000;
-const MAX_PSDU_BYTES: usize = 127;
-const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-const MAX_RECORDS: u64 = 10_000_000;
-const IO_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_SUMMARY_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Limits {
-    max_input_bytes: u64,
-    max_records: u64,
-}
-
-impl Limits {
-    pub(crate) fn from_cli(max_input_mib: u32, max_records: u64) -> Result<Self> {
-        ensure!(
-            (1..=8192).contains(&max_input_mib),
-            "candidate input limit must be 1..=8192 MiB per lane"
-        );
-        ensure!(
-            (1..=MAX_RECORDS).contains(&max_records),
-            "candidate record limit must be 1..={MAX_RECORDS} per lane"
-        );
-        Ok(Self {
-            max_input_bytes: u64::from(max_input_mib) * 1024 * 1024,
-            max_records,
-        })
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct Request {
@@ -88,216 +59,6 @@ pub(crate) struct Summary {
     configured_max_records: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ArchiveHeader {
-    channel: u8,
-}
-
-#[derive(Debug)]
-struct Candidate {
-    chip_count: u64,
-    psdu: [u8; MAX_PSDU_BYTES],
-    psdu_length: usize,
-    valid_fcs: bool,
-}
-
-impl Candidate {
-    fn psdu(&self) -> &[u8] {
-        &self.psdu[..self.psdu_length]
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Snapshot {
-    bytes: u64,
-    modified: SystemTime,
-    device: u64,
-    inode: u64,
-}
-
-#[derive(Debug)]
-struct SourceReport {
-    bytes: u64,
-    sha256: String,
-    records: u64,
-    valid_fcs_records: u64,
-}
-
-#[derive(Debug)]
-struct ArchiveReader {
-    path: PathBuf,
-    reader: BufReader<File>,
-    before: Snapshot,
-    digest: Sha256,
-    header: ArchiveHeader,
-    consumed: u64,
-    records: u64,
-    valid_fcs_records: u64,
-    last_chip_count: Option<u64>,
-    max_records: u64,
-}
-
-impl ArchiveReader {
-    fn open(path: &Path, limits: Limits) -> Result<Self> {
-        let path_metadata = fs::symlink_metadata(path)
-            .with_context(|| format!("inspect candidate archive path {}", path.display()))?;
-        ensure!(
-            path_metadata.file_type().is_file(),
-            "candidate archive must be a direct regular file"
-        );
-        let file = File::open(path)
-            .with_context(|| format!("open candidate archive {}", path.display()))?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file(),
-            "candidate archive must be a regular file"
-        );
-        ensure!(
-            metadata.dev() == path_metadata.dev() && metadata.ino() == path_metadata.ino(),
-            "candidate archive path changed while opening"
-        );
-        ensure!(
-            (FILE_HEADER_LEN as u64..=limits.max_input_bytes).contains(&metadata.len()),
-            "candidate archive byte length is outside the configured per-lane limit"
-        );
-        let before = Snapshot {
-            bytes: metadata.len(),
-            modified: metadata
-                .modified()
-                .context("read candidate archive modification time")?,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        };
-        let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, file);
-        let mut digest = Sha256::new();
-        let mut bytes = [0u8; FILE_HEADER_LEN];
-        read_exact_hashed(
-            &mut reader,
-            &mut bytes,
-            &mut digest,
-            "read candidate archive header",
-        )?;
-        let header = parse_file_header(&bytes)?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            reader,
-            before,
-            digest,
-            header,
-            consumed: FILE_HEADER_LEN as u64,
-            records: 0,
-            valid_fcs_records: 0,
-            last_chip_count: None,
-            max_records: limits.max_records,
-        })
-    }
-
-    fn next_candidate(&mut self) -> Result<Option<Candidate>> {
-        if self.consumed == self.before.bytes {
-            return Ok(None);
-        }
-        ensure!(
-            self.before.bytes - self.consumed >= RECORD_HEADER_LEN as u64,
-            "truncated candidate record header"
-        );
-        ensure!(
-            self.records < self.max_records,
-            "candidate record limit exceeded"
-        );
-        let mut header = [0u8; RECORD_HEADER_LEN];
-        read_exact_hashed(
-            &mut self.reader,
-            &mut header,
-            &mut self.digest,
-            "read candidate record header",
-        )?;
-        self.consumed = checked_add(self.consumed, RECORD_HEADER_LEN as u64, "input bytes")?;
-        ensure!(
-            &header[..4] == RECORD_MAGIC,
-            "invalid candidate record magic"
-        );
-        let record_length = u64::from(u32_le(&header, 4));
-        let chip_count = u64_le(&header, 8);
-        ensure!(
-            chip_count > 0,
-            "candidate recovered chip count must be positive"
-        );
-        ensure!(
-            self.last_chip_count.is_none_or(|prior| chip_count > prior),
-            "candidate recovered chip counts must be strictly increasing"
-        );
-        let psdu_length = usize::from(u16_le(&header, 16));
-        ensure!(
-            (1..=MAX_PSDU_BYTES).contains(&psdu_length),
-            "candidate PSDU length must be 1..={MAX_PSDU_BYTES}"
-        );
-        ensure!(u16_le(&header, 18) == 0, "unknown candidate record flags");
-        ensure!(
-            record_length == (RECORD_HEADER_LEN + psdu_length) as u64,
-            "candidate record length does not match PSDU length"
-        );
-        ensure!(
-            u64::try_from(psdu_length)? <= self.before.bytes - self.consumed,
-            "truncated candidate PSDU"
-        );
-        let mut psdu = [0u8; MAX_PSDU_BYTES];
-        read_exact_hashed(
-            &mut self.reader,
-            &mut psdu[..psdu_length],
-            &mut self.digest,
-            "read candidate PSDU",
-        )?;
-        self.consumed = checked_add(self.consumed, u64::try_from(psdu_length)?, "input bytes")?;
-        self.records = checked_add(self.records, 1, "candidate records")?;
-        self.last_chip_count = Some(chip_count);
-        let valid_fcs = valid_fcs(&psdu[..psdu_length]);
-        if valid_fcs {
-            self.valid_fcs_records =
-                checked_add(self.valid_fcs_records, 1, "valid-FCS candidate records")?;
-        }
-        Ok(Some(Candidate {
-            chip_count,
-            psdu,
-            psdu_length,
-            valid_fcs,
-        }))
-    }
-
-    fn finish(mut self) -> Result<SourceReport> {
-        ensure!(
-            self.consumed == self.before.bytes,
-            "candidate archive length changed while reading"
-        );
-        let mut trailing = [0u8; 1];
-        ensure!(
-            self.reader.read(&mut trailing)? == 0,
-            "candidate archive grew while reading"
-        );
-        let metadata = self.reader.get_ref().metadata()?;
-        let path_metadata = fs::symlink_metadata(&self.path)
-            .context("reinspect candidate archive path after comparison")?;
-        ensure!(
-            path_metadata.file_type().is_file(),
-            "candidate archive path is no longer a direct regular file"
-        );
-        ensure!(
-            metadata.len() == self.before.bytes
-                && metadata.modified()? == self.before.modified
-                && metadata.dev() == self.before.device
-                && metadata.ino() == self.before.inode
-                && path_metadata.dev() == self.before.device
-                && path_metadata.ino() == self.before.inode,
-            "candidate archive changed while reading"
-        );
-        Ok(SourceReport {
-            bytes: self.before.bytes,
-            sha256: format!("{:x}", self.digest.finalize()),
-            records: self.records,
-            valid_fcs_records: self.valid_fcs_records,
-        })
-    }
-}
-
 #[derive(Debug, Default, Eq, PartialEq)]
 struct Partitions {
     overlap: u64,
@@ -334,89 +95,6 @@ impl Partitions {
     }
 }
 
-fn checked_add(left: u64, right: u64, what: &'static str) -> Result<u64> {
-    left.checked_add(right)
-        .with_context(|| format!("{what} count overflow"))
-}
-
-fn u16_le(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().expect("fixed header"))
-}
-
-fn u32_le(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("fixed header"))
-}
-
-fn u64_le(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("fixed header"))
-}
-
-fn read_exact_hashed(
-    reader: &mut impl Read,
-    bytes: &mut [u8],
-    digest: &mut Sha256,
-    context: &'static str,
-) -> Result<()> {
-    reader.read_exact(bytes).context(context)?;
-    digest.update(bytes);
-    Ok(())
-}
-
-fn parse_file_header(bytes: &[u8; FILE_HEADER_LEN]) -> Result<ArchiveHeader> {
-    ensure!(&bytes[..8] == FILE_MAGIC, "invalid candidate archive magic");
-    ensure!(
-        u16_le(bytes, 8) == VERSION,
-        "unsupported candidate archive version"
-    );
-    ensure!(
-        usize::from(u16_le(bytes, 10)) == FILE_HEADER_LEN,
-        "unsupported candidate archive header length"
-    );
-    let channel = bytes[12];
-    ensure!(
-        (11..=26).contains(&channel),
-        "candidate archive channel must be 11..=26"
-    );
-    ensure!(bytes[13] == 0, "unknown candidate archive flags");
-    ensure!(
-        u16_le(bytes, 14) == 0,
-        "candidate archive reserved field is nonzero"
-    );
-    ensure!(
-        u32_le(bytes, 16) == CHANNEL_SAMPLE_RATE_HZ,
-        "candidate archive channel sample rate must be {CHANNEL_SAMPLE_RATE_HZ} Hz"
-    );
-    ensure!(
-        u32_le(bytes, 20) == RECOVERED_CHIP_RATE_HZ,
-        "candidate archive recovered chip rate must be {RECOVERED_CHIP_RATE_HZ} chips/s"
-    );
-    Ok(ArchiveHeader { channel })
-}
-
-fn dot15d4_fcs(bytes: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for byte in bytes {
-        crc ^= u16::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0x8408
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
-fn valid_fcs(psdu: &[u8]) -> bool {
-    if psdu.len() < 2 {
-        return false;
-    }
-    let payload_end = psdu.len() - 2;
-    let received = u16::from_le_bytes([psdu[payload_end], psdu[payload_end + 1]]);
-    received == dot15d4_fcs(&psdu[..payload_end])
-}
-
 fn compare_readers(hard: &mut ArchiveReader, soft: &mut ArchiveReader) -> Result<Partitions> {
     let mut partitions = Partitions::default();
     let mut hard_candidate = hard.next_candidate()?;
@@ -426,23 +104,23 @@ fn compare_readers(hard: &mut ArchiveReader, soft: &mut ArchiveReader) -> Result
             (Some(hard_value), Some(soft_value)) => {
                 match hard_value.chip_count.cmp(&soft_value.chip_count) {
                     std::cmp::Ordering::Less => {
-                        partitions.add_hard_only(hard_value.valid_fcs)?;
+                        partitions.add_hard_only(hard_value.status == FcsStatus::Valid)?;
                         hard_candidate = hard.next_candidate()?;
                     }
                     std::cmp::Ordering::Greater => {
-                        partitions.add_soft_only(soft_value.valid_fcs)?;
+                        partitions.add_soft_only(soft_value.status == FcsStatus::Valid)?;
                         soft_candidate = soft.next_candidate()?;
                     }
                     std::cmp::Ordering::Equal => {
                         if hard_value.psdu() == soft_value.psdu() {
                             ensure!(
-                                hard_value.valid_fcs == soft_value.valid_fcs,
+                                hard_value.status == soft_value.status,
                                 "identical candidates have inconsistent FCS classification"
                             );
-                            partitions.add_overlap(hard_value.valid_fcs)?;
+                            partitions.add_overlap(hard_value.status == FcsStatus::Valid)?;
                         } else {
-                            partitions.add_hard_only(hard_value.valid_fcs)?;
-                            partitions.add_soft_only(soft_value.valid_fcs)?;
+                            partitions.add_hard_only(hard_value.status == FcsStatus::Valid)?;
+                            partitions.add_soft_only(soft_value.status == FcsStatus::Valid)?;
                         }
                         hard_candidate = hard.next_candidate()?;
                         soft_candidate = soft.next_candidate()?;
@@ -450,11 +128,11 @@ fn compare_readers(hard: &mut ArchiveReader, soft: &mut ArchiveReader) -> Result
                 }
             }
             (Some(hard_value), None) => {
-                partitions.add_hard_only(hard_value.valid_fcs)?;
+                partitions.add_hard_only(hard_value.status == FcsStatus::Valid)?;
                 hard_candidate = hard.next_candidate()?;
             }
             (None, Some(soft_value)) => {
-                partitions.add_soft_only(soft_value.valid_fcs)?;
+                partitions.add_soft_only(soft_value.status == FcsStatus::Valid)?;
                 soft_candidate = soft.next_candidate()?;
             }
             (None, None) => break,
@@ -528,12 +206,12 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
 
     ensure!(
         checked_add(partitions.overlap, partitions.hard_only, "hard partition")?
-            == hard_report.records,
+            == hard_report.counts.records,
         "hard comparison partition does not match its archive"
     );
     ensure!(
         checked_add(partitions.overlap, partitions.soft_only, "soft partition")?
-            == soft_report.records,
+            == soft_report.counts.records,
         "soft comparison partition does not match its archive"
     );
     ensure!(
@@ -541,7 +219,7 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
             partitions.overlap_valid,
             partitions.hard_only_valid,
             "valid hard partition",
-        )? == hard_report.valid_fcs_records,
+        )? == hard_report.counts.valid,
         "valid hard comparison partition does not match its archive"
     );
     ensure!(
@@ -549,7 +227,7 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
             partitions.overlap_valid,
             partitions.soft_only_valid,
             "valid soft partition",
-        )? == soft_report.valid_fcs_records,
+        )? == soft_report.counts.valid,
         "valid soft comparison partition does not match its archive"
     );
     let identity_union_record_count = checked_add(
@@ -578,10 +256,10 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
         ieee802154_channel: channel,
         channel_sample_rate_hz: CHANNEL_SAMPLE_RATE_HZ,
         recovered_chip_rate_hz: RECOVERED_CHIP_RATE_HZ,
-        hard_candidate_record_count: hard_report.records,
-        soft_candidate_record_count: soft_report.records,
-        hard_valid_fcs_record_count: hard_report.valid_fcs_records,
-        soft_valid_fcs_record_count: soft_report.valid_fcs_records,
+        hard_candidate_record_count: hard_report.counts.records,
+        soft_candidate_record_count: soft_report.counts.records,
+        hard_valid_fcs_record_count: hard_report.counts.valid,
+        soft_valid_fcs_record_count: soft_report.counts.valid,
         exact_identity_overlap_record_count: partitions.overlap,
         hard_only_record_count: partitions.hard_only,
         soft_only_record_count: partitions.soft_only,

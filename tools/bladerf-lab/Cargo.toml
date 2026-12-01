@@ -6,19 +6,23 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Receive-only bladeRF micro xA9 capture, analysis, and workspace tools"
 
+[lints]
+workspace = true
+
 [features]
-analysis = ["dep:rustfft", "dep:plotters"]
+analysis = ["dep:cairo-rs", "dep:plotters", "dep:plotters-cairo", "dep:rustfft"]
 default = ["analysis", "radio"]
-radio = ["dep:ctrlc", "dep:data-encoding", "dep:nix", "dep:ring", "dep:soapysdr"]
+radio = ["dep:ctrlc", "dep:data-encoding", "dep:nix", "dep:ring", "dep:soapysdr", "dep:time"]
 
 [dependencies]
 anyhow = "1"
-chrono = { default-features = false, features = ["clock", "std"], version = "0.4" }
+cairo-rs = { default-features = false, features = ["png"], optional = true, version = "0.22" }
 clap = { features = ["derive"], version = "4.5" }
 ctrlc = { features = ["termination"], optional = true, version = "3.4" }
 data-encoding = { optional = true, version = "2" }
 nix = { features = ["fs"], default-features = false, optional = true, version = "0.31" }
 num-complex = "0.4"
+plotters-cairo = { optional = true, version = "0.9" }
 ring = { version = "0.17", default-features = false, optional = true }
 rustfft = { optional = true, version = "6" }
 serde = { features = ["derive"], version = "1" }
@@ -26,9 +30,10 @@ serde_json = "1"
 sha2 = "0.10"
 soapysdr = { optional = true, version = "=0.5.1" }
 tempfile = "3"
+time = { optional = true, workspace = true }
 
 [dependencies.plotters]
 default-features = false
-features = ["bitmap_backend", "bitmap_encoder", "ttf", "line_series"]
+features = ["line_series"]
 optional = true
 version = "0.3.7"

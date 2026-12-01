@@ -18,6 +18,6 @@ Use a fresh output directory. For capture or IQ replay, first build a
 
 ## Guides
 
-- [Capture, saved-IQ replay and burst analysis](docs/guide.md#capture-and-inspect)
-- [Decoder scope and validation](docs/guide.md#decoder-scope)
-- [Bandwidth, timing and signal metadata](docs/guide.md#bandwidth-timing-and-signal-metadata)
+- [Capture, saved-IQ replay and burst analysis](docs/capture.md#capture-and-inspect)
+- [Decoder scope and validation](docs/observations.md#decoder-scope)
+- [Bandwidth, timing and signal metadata](docs/observations.md#bandwidth-timing-and-signal-metadata)

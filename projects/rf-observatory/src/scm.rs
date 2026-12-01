@@ -5,14 +5,14 @@ mod frame;
 mod legacy_frame;
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use crate::dsp::{Iq16, ScmChannel};
-use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
+use crate::identify::{ChannelRecording, MAX_RETAINED_FRAMES};
 use crate::spectrum::CENTER_GUARD_HZ;
 use crate::{
     MAX_CENTER_HZ, MAX_SAMPLES, MIN_CENTER_HZ, SAMPLE_RATE, file_pin, private_output, receiver,
@@ -28,36 +28,7 @@ pub(crate) const FRAME_DWELL_MS: u64 = 16;
 pub(crate) const LEGACY_MIN_SWEEP_SAMPLES: u64 = 120_000;
 /// Minimum planned visit with room for a complete legacy SCM frame.
 pub(crate) const LEGACY_FRAME_DWELL_MS: u64 = 12;
-/// Default number of retained frame observations.
-pub(crate) const DEFAULT_RETAINED_FRAMES: usize = 256;
-/// Maximum number of retained frame observations.
-pub(crate) const MAX_RETAINED_FRAMES: usize = 4_096;
 const IQ_BYTES: u64 = 4;
-
-/// Select an Itron endpoint carrier in a saved SC16 Q11 file.
-#[derive(Debug, clap::Args)]
-pub(crate) struct Args {
-    /// Saved little-endian SC16 Q11 IQ.
-    input: PathBuf,
-    /// Actual acquisition center in hertz.
-    #[arg(long)]
-    center_hz: u64,
-    /// Nominal endpoint carrier in hertz.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(MIN_CENTER_HZ..=MAX_CENTER_HZ))]
-    channel_hz: u64,
-    /// Acquisition sample rate in samples per second.
-    #[arg(long, default_value_t = SAMPLE_RATE)]
-    sample_rate_hz: u32,
-    /// Maximum original samples to analyze from sample zero.
-    #[arg(long, default_value_t = MAX_SAMPLES, value_parser = clap::value_parser!(u64).range(1..=MAX_SAMPLES))]
-    max_samples: u64,
-    /// Maximum number of verified observations to retain.
-    #[arg(long, default_value_t = DEFAULT_RETAINED_FRAMES, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_RETAINED_FRAMES as u64))]
-    max_frames: usize,
-    /// New private JSON report file in an existing directory.
-    #[arg(long)]
-    output: PathBuf,
-}
 
 #[derive(Serialize)]
 struct Observation {
@@ -181,9 +152,7 @@ pub(crate) struct Channel {
 impl Channel {
     /// Check whether this channel fits the available acquisition passband.
     pub(crate) fn is_covered(self) -> bool {
-        let readback_range = (MIN_CENTER_HZ - ACQUISITION_CENTER_TOLERANCE_HZ)
-            ..=(MAX_CENTER_HZ + ACQUISITION_CENTER_TOLERANCE_HZ);
-        if !readback_range.contains(&self.center_hz)
+        if !receiver::valid_center_readback(self.center_hz)
             || !(MIN_CENTER_HZ..=MAX_CENTER_HZ).contains(&self.channel_hz)
         {
             return false;
@@ -336,10 +305,15 @@ fn check_stop(stop: &AtomicBool, format: Format) -> Result<()> {
 ///
 /// # Errors
 /// Rejects invalid or changed IQ, interruption, and publication failures.
-pub(crate) fn identify(root: &Path, args: Args, format: Format, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn identify(
+    root: &Path,
+    args: ChannelRecording,
+    format: Format,
+    stop: &AtomicBool,
+) -> Result<()> {
     check_stop(stop, format)?;
     let name = format.name();
-    let source = root.join(args.input);
+    let source = root.join(args.recording.input);
     let output = root.join(args.output);
     let (mut input, length) = file_pin::open_regular(&source, MAX_SAMPLES * IQ_BYTES)?;
     let before = input.metadata()?;
@@ -348,9 +322,9 @@ pub(crate) fn identify(root: &Path, args: Args, format: Format, stop: &AtomicBoo
         "{name} input needs complete SC16 Q11 I/Q pairs"
     );
     let report = Channel {
-        center_hz: args.center_hz,
+        center_hz: args.recording.center_hz,
         channel_hz: args.channel_hz,
-        sample_rate_hz: args.sample_rate_hz,
+        sample_rate_hz: args.recording.sample_rate_hz,
     }
     .replay(
         format,

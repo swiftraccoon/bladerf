@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
+use time::{UtcDateTime, format_description::well_known::Rfc3339};
 
 use super::inventory::{Inventory, Limits, SourceContext, TimestampBasis};
 use super::{Band, Capture, Engine, Receive};
@@ -497,7 +497,7 @@ fn run_plan(
                 output: None,
             };
             let (_, frequency_hz) = capture_args.validate()?;
-            let started_utc = Utc::now().to_rfc3339();
+            let started_utc = UtcDateTime::now().format(&Rfc3339)?;
             let offset = start.elapsed().as_secs_f64();
             journal(
                 &mut log,
@@ -518,7 +518,7 @@ fn run_plan(
                 tuned_frequency_hz: frequency_hz,
                 session: format!("sessions/{name}"),
                 started_utc,
-                ended_utc: Utc::now().to_rfc3339(),
+                ended_utc: UtcDateTime::now().format(&Rfc3339)?,
                 start_offset_seconds: offset,
                 end_offset_seconds: start.elapsed().as_secs_f64(),
                 recorded_sample_seconds: sample_metadata.map(|(n, _)| n as f64 / 20_000_000.0),

@@ -1,10 +1,19 @@
 //! Identify repeated 5G NR downlink synchronization from saved IQ.
 
+pub(crate) mod bands;
 mod batch;
 mod channel;
+mod coreset;
+mod ldpc;
+mod mac_rar;
+mod paging_uper;
 mod pbch;
+mod polar;
 mod pss;
 pub(crate) mod raster;
+mod si;
+mod sib1;
+mod sib1_uper;
 mod sss;
 
 use std::collections::BTreeMap;
@@ -118,10 +127,138 @@ struct Observation {
     carrier_offset_hz: f32,
 }
 
+/// Bounded summary of the admitted repeated synchronization observations.
+/// Timing is measured against the fitted matched-spacing comb; drift
+/// includes both transmitter and receiver clock error.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+struct Measurements {
+    strongest_pss_score: f32,
+    strongest_sss_score: f32,
+    mean_pss_score: f32,
+    mean_sss_score: f32,
+    mean_carrier_offset_hz: f32,
+    min_carrier_offset_hz: f32,
+    max_carrier_offset_hz: f32,
+    timing_drift_ppm: f64,
+    max_timing_residual_channel_samples: f64,
+}
+
+impl Measurements {
+    fn from_observations(observations: &[Observation], nominal_spacing_samples: usize) -> Self {
+        let count = observations.len() as f64;
+        let strongest_pss_score = observations
+            .iter()
+            .map(|item| item.pss_score)
+            .fold(0.0, f32::max);
+        let strongest_sss_score = observations
+            .iter()
+            .map(|item| item.sss_score)
+            .fold(0.0, f32::max);
+        let mean_pss_score = (observations
+            .iter()
+            .map(|item| f64::from(item.pss_score))
+            .sum::<f64>()
+            / count) as f32;
+        let mean_sss_score = (observations
+            .iter()
+            .map(|item| f64::from(item.sss_score))
+            .sum::<f64>()
+            / count) as f32;
+        let mean_carrier_offset_hz = (observations
+            .iter()
+            .map(|item| f64::from(item.carrier_offset_hz))
+            .sum::<f64>()
+            / count) as f32;
+        let min_carrier_offset_hz = observations
+            .iter()
+            .map(|item| item.carrier_offset_hz)
+            .fold(f32::INFINITY, f32::min);
+        let max_carrier_offset_hz = observations
+            .iter()
+            .map(|item| item.carrier_offset_hz)
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        let mean_index = (count - 1.0) / 2.0;
+        let mean_start = observations
+            .iter()
+            .map(|item| item.pss_start_channel_sample as f64)
+            .sum::<f64>()
+            / count;
+        let mut numerator = 0.0;
+        let mut denominator = 0.0;
+        for (index, item) in observations.iter().enumerate() {
+            let delta_index = index as f64 - mean_index;
+            numerator += delta_index * (item.pss_start_channel_sample as f64 - mean_start);
+            denominator += delta_index * delta_index;
+        }
+        let nominal = nominal_spacing_samples as f64;
+        let slope = if denominator > 0.0 {
+            numerator / denominator
+        } else {
+            nominal
+        };
+        let intercept = mean_start - slope * mean_index;
+        let max_timing_residual_channel_samples = observations
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                (item.pss_start_channel_sample as f64 - (intercept + slope * index as f64)).abs()
+            })
+            .fold(0.0, f64::max);
+        Self {
+            strongest_pss_score,
+            strongest_sss_score,
+            mean_pss_score,
+            mean_sss_score,
+            mean_carrier_offset_hz,
+            min_carrier_offset_hz,
+            max_carrier_offset_hz,
+            timing_drift_ppm: (slope / nominal - 1.0) * 1_000_000.0,
+            max_timing_residual_channel_samples,
+        }
+    }
+}
+
+/// CFO/clock offsets relative to the strongest cell in the same channel.
+/// Differencing cancels common receiver-clock error; this is lab-scoped
+/// fingerprint evidence, not a hardware identity claim.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+struct DifferentialFingerprint {
+    reference_physical_cell_id: u16,
+    cfo_offset_hz: f32,
+    timing_drift_offset_ppm: f64,
+}
+
+fn differential_fingerprints(
+    cells: &[(u16, Measurements)],
+) -> Vec<Option<DifferentialFingerprint>> {
+    let Some(&(reference_id, reference)) = cells.iter().max_by(|a, b| {
+        a.1.strongest_pss_score
+            .total_cmp(&b.1.strongest_pss_score)
+            .then_with(|| b.0.cmp(&a.0))
+    }) else {
+        return Vec::new();
+    };
+    cells
+        .iter()
+        .map(|&(cell_id, measurements)| {
+            (cells.len() > 1 && cell_id != reference_id).then_some(DifferentialFingerprint {
+                reference_physical_cell_id: reference_id,
+                cfo_offset_hz: measurements.mean_carrier_offset_hz
+                    - reference.mean_carrier_offset_hz,
+                timing_drift_offset_ppm: measurements.timing_drift_ppm - reference.timing_drift_ppm,
+            })
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 struct Cell {
     physical_cell_id: u16,
     matched_spacing_ms: u32,
+    measurements: Measurements,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    differential_fingerprint: Option<DifferentialFingerprint>,
     observations: Vec<Observation>,
 }
 
@@ -157,6 +294,7 @@ fn repeated_run(observations: &[Observation], spacing: usize) -> Vec<Observation
 #[derive(Serialize)]
 pub(crate) struct ChannelEvidence {
     profile: Profile,
+    frequency_contexts: Vec<bands::FrequencyContext>,
     channel_sample_rate_hz: u32,
     channelized_samples: usize,
     pss_candidates: usize,
@@ -192,6 +330,38 @@ impl Evidence {
             .map(pbch::Evidence::frame_count)
             .sum()
     }
+
+    pub(crate) fn paging_count(&self) -> usize {
+        self.channels
+            .iter()
+            .filter_map(|channel| channel.pbch.as_ref())
+            .map(pbch::Evidence::paging_count)
+            .sum()
+    }
+
+    pub(crate) fn rar_count(&self) -> usize {
+        self.channels
+            .iter()
+            .filter_map(|channel| channel.pbch.as_ref())
+            .map(pbch::Evidence::rar_count)
+            .sum()
+    }
+
+    pub(crate) fn system_information_count(&self) -> usize {
+        self.channels
+            .iter()
+            .filter_map(|channel| channel.pbch.as_ref())
+            .map(pbch::Evidence::system_information_count)
+            .sum()
+    }
+
+    pub(crate) fn sib1_count(&self) -> usize {
+        self.channels
+            .iter()
+            .filter_map(|channel| channel.pbch.as_ref())
+            .map(pbch::Evidence::sib1_count)
+            .sum()
+    }
 }
 
 /// Reuse matched templates and FFT workspaces across already planned dwells.
@@ -199,6 +369,9 @@ pub(crate) struct Replayer {
     pss: pss::Searcher,
     sss: sss::Matcher,
     decode_pbch: bool,
+    decode_sib1: bool,
+    decode_paging: bool,
+    decode_system_information: bool,
 }
 
 impl Replayer {
@@ -207,11 +380,40 @@ impl Replayer {
             pss: pss::Searcher::new(),
             sss: sss::Matcher::new(),
             decode_pbch: false,
+            decode_sib1: false,
+            decode_paging: false,
+            decode_system_information: false,
         }
     }
 
     pub(crate) fn with_pbch(mut self, decode_pbch: bool) -> Self {
         self.decode_pbch = decode_pbch;
+        self
+    }
+
+    pub(crate) fn with_sib1(mut self, decode_sib1: bool) -> Self {
+        self.decode_sib1 = decode_sib1;
+        if decode_sib1 {
+            self.decode_pbch = true;
+        }
+        self
+    }
+
+    pub(crate) fn with_paging(mut self, decode_paging: bool) -> Self {
+        self.decode_paging = decode_paging;
+        if decode_paging {
+            self.decode_pbch = true;
+            self.decode_sib1 = true;
+        }
+        self
+    }
+
+    pub(crate) fn with_system_information(mut self, decode_system_information: bool) -> Self {
+        self.decode_system_information = decode_system_information;
+        if decode_system_information {
+            self.decode_pbch = true;
+            self.decode_sib1 = true;
+        }
         self
     }
 
@@ -243,23 +445,40 @@ impl Replayer {
             candidates.sort_unstable_by_key(|item| item.pss_start_channel_sample);
             let mut longest = Vec::new();
             let mut matched_spacing_ms = 0;
+            let mut matched_spacing_samples = 0;
             for spacing in SPACINGS_MS {
-                let run = repeated_run(&candidates, (rate / 1_000 * spacing) as usize);
+                let spacing_samples = (rate / 1_000 * spacing) as usize;
+                let run = repeated_run(&candidates, spacing_samples);
                 if run.len() > longest.len() {
                     longest = run;
                     matched_spacing_ms = spacing;
+                    matched_spacing_samples = spacing_samples;
                 }
             }
             if !longest.is_empty() {
+                let measurements =
+                    Measurements::from_observations(&longest, matched_spacing_samples);
                 cells.push(Cell {
                     physical_cell_id,
                     matched_spacing_ms,
+                    measurements,
+                    differential_fingerprint: None,
                     observations: longest,
                 });
             }
         }
+        let fingerprints = differential_fingerprints(
+            &cells
+                .iter()
+                .map(|cell| (cell.physical_cell_id, cell.measurements))
+                .collect::<Vec<_>>(),
+        );
+        for (cell, fingerprint) in cells.iter_mut().zip(fingerprints) {
+            cell.differential_fingerprint = fingerprint;
+        }
         Ok(ChannelEvidence {
             profile,
+            frequency_contexts: bands::ss_frequency_contexts(profile.ss_ref_hz),
             channel_sample_rate_hz: rate,
             channelized_samples: iq.len(),
             pss_candidates: search.peaks.len(),
@@ -327,6 +546,15 @@ pub(crate) struct Args {
     /// Decode and CRC-check the public NR PBCH for repeated cells.
     #[arg(long)]
     nr_pbch: bool,
+    /// Decode SIB1 for PBCH-confirmed NR cells.
+    #[arg(long)]
+    nr_sib1: bool,
+    /// Blind-search count-only paging/RAR metadata (implies --nr-sib1).
+    #[arg(long)]
+    nr_paging: bool,
+    /// Decode SIB1-scheduled later system information (implies --nr-sib1).
+    #[arg(long)]
+    nr_system_information: bool,
     /// Maximum original-rate samples analyzed from sample zero.
     #[arg(long, default_value_t = MAX_PREFIX_SAMPLES, value_parser = clap::value_parser!(u64).range(MIN_DWELL_SAMPLES..=MAX_PREFIX_SAMPLES))]
     max_samples: u64,
@@ -347,6 +575,8 @@ struct Report {
     cell_reports: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pbch_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_information_reports: Option<usize>,
     #[serde(flatten)]
     evidence: Evidence,
 }
@@ -377,15 +607,20 @@ pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()>
         analyzed_samples >= MIN_DWELL_SAMPLES,
         "NR synchronization requires at least {MIN_DWELL_SAMPLES} samples"
     );
-    let evidence = Replayer::new().with_pbch(args.nr_pbch).replay(
-        &mut input,
-        args.center_hz,
-        analyzed_samples,
-        &[args.profile],
-        stop,
-    )?;
+    let evidence = Replayer::new()
+        .with_pbch(args.nr_pbch)
+        .with_sib1(args.nr_sib1)
+        .with_paging(args.nr_paging)
+        .with_system_information(args.nr_system_information)
+        .replay(
+            &mut input,
+            args.center_hz,
+            analyzed_samples,
+            &[args.profile],
+            stop,
+        )?;
     let report = Report {
-        schema_version: 1,
+        schema_version: 2,
         operation: "identify_nr_in_saved_iq",
         sample_format: "SC16_Q11_LE",
         center_frequency_hz: args.center_hz,
@@ -393,7 +628,14 @@ pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()>
         source_samples,
         analyzed_samples,
         cell_reports: evidence.cell_count(),
-        pbch_reports: args.nr_pbch.then(|| evidence.pbch_count()),
+        system_information_reports: args
+            .nr_system_information
+            .then(|| evidence.system_information_count()),
+        pbch_reports: (args.nr_pbch
+            || args.nr_sib1
+            || args.nr_paging
+            || args.nr_system_information)
+            .then(|| evidence.pbch_count()),
         evidence,
     };
     let output = root.join(args.output);

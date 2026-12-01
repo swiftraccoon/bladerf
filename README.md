@@ -25,7 +25,8 @@ Use the [handbook](docs/handbook/index.md) for hardware background and the
 | [patches](patches/README.md) | Changes applied to pinned upstream sources |
 | [vendor](vendor/README.md) | Checked-in third-party sources |
 
-Monitoring projects include the [RF observatory](projects/rf-observatory/README.md),
+Monitoring projects include the [live web dashboard](projects/rf-dashboard/README.md),
+the [RF observatory](projects/rf-observatory/README.md),
 [digital monitor](projects/digital-monitor/README.md),
 [Wi-Fi monitor](projects/wifi-monitor/README.md),
 [Bluetooth monitor](projects/bluetooth-monitor/README.md), and

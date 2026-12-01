@@ -11,11 +11,8 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use crate::dsp::{SensorChannel, fsk::Discriminator};
-use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
 use crate::spectrum::CENTER_GUARD_HZ;
-use crate::{
-    MAX_CENTER_HZ, MAX_SAMPLES, MIN_CENTER_HZ, SAMPLE_RATE, file_pin, private_output, receiver,
-};
+use crate::{MAX_SAMPLES, SAMPLE_RATE, file_pin, private_output, receiver};
 
 /// Default receive channel for the PMV-107J format.
 pub(crate) const DEFAULT_CHANNEL_HZ: u64 = 315_000_000;
@@ -118,9 +115,7 @@ impl Channel {
     /// Full-width sweeps leave the DC guard clear. Narrow recordings may
     /// already be centered on the sensor channel.
     pub(crate) fn is_covered(self) -> bool {
-        let readback_range = (MIN_CENTER_HZ - ACQUISITION_CENTER_TOLERANCE_HZ)
-            ..=(MAX_CENTER_HZ + ACQUISITION_CENTER_TOLERANCE_HZ);
-        if !readback_range.contains(&self.center_hz) || self.channel_hz == 0 {
+        if !receiver::valid_center_readback(self.center_hz) || self.channel_hz == 0 {
             return false;
         }
         let width = SensorChannel::HALF_WIDTH_HZ;

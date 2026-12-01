@@ -4,8 +4,10 @@ use std::f64::consts::TAU;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::atomic::AtomicBool;
 
 use data_encoding::HEXLOWER;
+use rf_observatory::identify::{Request, SavedSweep};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -57,7 +59,9 @@ fn replay(root: &Path, output: &str, input_rate_hz: usize, center_hz: u64, prefi
     let result = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
         .args([
-            "identify-adsb",
+            "identify",
+            "iq",
+            "adsb",
             "squitters.sc16q11",
             "--center-hz",
             &center_hz.to_string(),
@@ -135,21 +139,22 @@ fn archive_sweep(root: &Path, nominal_hz: u64, observed_hz: u64, iq: &[u8]) -> (
 
 fn saved_sweep_command(
     root: &Path,
-    action: &str,
+    action: &[&str],
     capture: &str,
     output: &str,
     extra: &[&str],
 ) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
-        .args([action, capture, "--output", output])
+        .args(action)
+        .args([capture, "--output", output])
         .args(extra)
         .output()
         .unwrap()
 }
 
-fn sweep_replay(root: &Path, capture: &str, output: &str, extra: &[&str]) -> Output {
-    saved_sweep_command(root, "identify-adsb-sweep", capture, output, extra)
+fn sweep_replay(root: &Path, scope: &str, capture: &str, output: &str, extra: &[&str]) -> Output {
+    saved_sweep_command(root, &["identify", scope, "adsb"], capture, output, extra)
 }
 
 fn read_report(root: &Path, path: &str, result: Output) -> Value {
@@ -207,7 +212,13 @@ fn uat_profile_reuses_the_fixed_channel_and_bounds_shared_sweep_replay() {
     let dedicated = read_report(
         root,
         "uat.json",
-        saved_sweep_command(root, "identify-uat-sweep", "capture", "uat.json", &[]),
+        saved_sweep_command(
+            root,
+            &["identify", "sweep", "uat"],
+            "capture",
+            "uat.json",
+            &[],
+        ),
     );
     assert_eq!(dedicated["operation"], "identify_uat_in_saved_sweeps");
     assert_eq!(dedicated["decoded_samples"], SWEEP_SAMPLES);
@@ -238,16 +249,27 @@ fn uat_profile_reuses_the_fixed_channel_and_bounds_shared_sweep_replay() {
         "shared.json",
         saved_sweep_command(
             root,
-            "replay-sweep",
+            &["identify", "sweep", "combined"],
             "capture",
             "shared.json",
             &["--signal-profile", "profile.json", "--share-iq"],
         ),
     );
     assert_eq!(shared["uat"], dedicated);
+    Request::from_profile(
+        SavedSweep::Single("capture".into()),
+        "profile.json",
+        "api.json",
+    )
+    .run(root, &AtomicBool::new(false))
+    .unwrap();
+    assert_eq!(
+        fs::read(root.join("shared.json")).unwrap(),
+        fs::read(root.join("api.json")).unwrap(),
+    );
     let shortfall = saved_sweep_command(
         root,
-        "replay-sweep",
+        &["identify", "sweep", "combined"],
         "capture",
         "rejected.json",
         &[
@@ -422,9 +444,10 @@ fn sweep_series_retains_repeated_frames_with_dwell_provenance() {
         "series.json",
         sweep_replay(
             root,
+            "series",
             ".",
             "series.json",
-            &["--series", "--max-samples-per-dwell", &prefix.to_string()],
+            &["--max-samples-per-dwell", &prefix.to_string()],
         ),
     );
     assert_eq!(report["schema_version"], 1);
@@ -493,13 +516,10 @@ fn sweep_series_retains_repeated_frames_with_dwell_provenance() {
     let original = fs::read(&report_path).unwrap();
     let collision = sweep_replay(
         root,
+        "series",
         ".",
         "series.json",
-        &[
-            "--series",
-            "--max-samples-per-dwell",
-            &(prefix + 1).to_string(),
-        ],
+        &["--max-samples-per-dwell", &(prefix + 1).to_string()],
     );
     let stderr = String::from_utf8_lossy(&collision.stderr);
     assert!(!collision.status.success());
@@ -511,10 +531,10 @@ fn sweep_series_retains_repeated_frames_with_dwell_provenance() {
     fs::write(root.join("pass-0001/tune-0001/wideband.sc16q11"), first).unwrap();
     let output = sweep_replay(
         root,
+        "series",
         ".",
         "budget.json",
         &[
-            "--series",
             "--max-samples-per-dwell",
             &prefix.to_string(),
             "--max-total-samples",
@@ -543,6 +563,7 @@ fn sweep_replay_distinguishes_short_and_uncovered_at_the_readback_edge() {
         "short.json",
         sweep_replay(
             root,
+            "sweep",
             "inside",
             "short.json",
             &["--max-samples-per-dwell", "2439"],
@@ -570,7 +591,7 @@ fn sweep_replay_distinguishes_short_and_uncovered_at_the_readback_edge() {
     let outside = read_report(
         root,
         "outside.json",
-        sweep_replay(root, "outside", "outside.json", &[]),
+        sweep_replay(root, "sweep", "outside", "outside.json", &[]),
     );
     assert_eq!(outside["source_capture_sha256"], outside_receipt);
     assert_eq!(outside["dwell_count"], 1);
@@ -586,6 +607,7 @@ fn sweep_replay_distinguishes_short_and_uncovered_at_the_readback_edge() {
 
     let invalid = sweep_replay(
         root,
+        "sweep",
         "inside",
         "invalid.json",
         &["--max-samples-per-dwell", "2440"],
@@ -628,11 +650,10 @@ fn combined_replay_matches_standalone_sections_and_preserves_existing_report() {
     let output = "combined.json";
     let result = saved_sweep_command(
         root,
-        "replay-sweep",
+        &["identify", "series", "combined"],
         ".",
         output,
         &[
-            "--series",
             "--adsb",
             "--aprs-channel-hz",
             "1090000000",
@@ -652,29 +673,27 @@ fn combined_replay_matches_standalone_sections_and_preserves_existing_report() {
     assert_eq!(report["pass_count"], 2);
     assert_eq!(report["dwell_count"], 2);
 
-    let lanes: [(&str, &str, &[&str]); 4] = [
+    let lanes: [(&str, &[&str], &[&str]); 4] = [
         (
             "aprs",
-            "identify-aprs-sweep",
+            &["identify", "series", "aprs"],
             &["--channel-hz", "1090000000", "--channel-hz", "144390000"],
         ),
-        ("adsb", "identify-adsb-sweep", &[]),
+        ("adsb", &["identify", "series", "adsb"], &[]),
         (
             "lora",
-            "probe-lora-sweep",
-            &["--profile", "1090000000:125000:7"],
+            &["probe-lora-sweep"],
+            &["--series", "--profile", "1090000000:125000:7"],
         ),
         (
             "lte",
-            "identify-lte-sweep",
+            &["identify", "series", "lte"],
             &["--lower-hz", "1089900000", "--upper-hz", "1090000000"],
         ),
     ];
     for (section, command, flags) in lanes {
         let name = format!("{section}.json");
-        let mut options = vec!["--series"];
-        options.extend_from_slice(flags);
-        let result = saved_sweep_command(root, command, ".", &name, &options);
+        let result = saved_sweep_command(root, command, ".", &name, flags);
         let standalone = read_report(root, &name, result);
         assert_eq!(
             report[section], standalone,
@@ -697,18 +716,30 @@ fn combined_replay_matches_standalone_sections_and_preserves_existing_report() {
         }])
     );
 
-    let flags = ["--series", "--adsb"];
+    let flags = ["--adsb"];
     let adsb_only = read_report(
         root,
         "adsb-only.json",
-        saved_sweep_command(root, "replay-sweep", ".", "adsb-only.json", &flags),
+        saved_sweep_command(
+            root,
+            &["identify", "series", "combined"],
+            ".",
+            "adsb-only.json",
+            &flags,
+        ),
     );
     assert_eq!(adsb_only["adsb"], report["adsb"]);
     for omitted in ["aprs", "lora", "lte"] {
         assert!(adsb_only.get(omitted).is_none());
     }
     let bytes = fs::read(root.join(output)).unwrap();
-    let collision = saved_sweep_command(root, "replay-sweep", ".", output, &flags);
+    let collision = saved_sweep_command(
+        root,
+        &["identify", "series", "combined"],
+        ".",
+        output,
+        &flags,
+    );
     let stderr = String::from_utf8_lossy(&collision.stderr);
     assert!(!collision.status.success());
     assert!(stderr.contains("without replacing output"), "{stderr}");
@@ -731,7 +762,13 @@ fn combined_replay_leaves_no_report_if_no_lane_is_selected_or_a_lane_fails() {
             "outside SC16 Q11",
         ),
     ] {
-        let result = saved_sweep_command(root, "replay-sweep", ".", "invalid.json", flags);
+        let result = saved_sweep_command(
+            root,
+            &["identify", "sweep", "combined"],
+            ".",
+            "invalid.json",
+            flags,
+        );
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success());
         assert!(stderr.contains(error), "{stderr}");
@@ -763,7 +800,14 @@ fn combined_replay_plans_all_lanes_before_reading_iq() {
     ];
     let result = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
-        .args(["replay-sweep", ".", "--plan-only", "--share-iq"])
+        .args([
+            "identify",
+            "sweep",
+            "combined",
+            ".",
+            "--plan-only",
+            "--share-iq",
+        ])
         .args(selection)
         .output()
         .unwrap();
@@ -849,8 +893,13 @@ fn combined_replay_plans_all_lanes_before_reading_iq() {
     ] {
         let mut shared_flags = flags.to_vec();
         shared_flags.push("--share-iq");
-        let result =
-            saved_sweep_command(root, "replay-sweep", ".", "unpublished.json", &shared_flags);
+        let result = saved_sweep_command(
+            root,
+            &["identify", "sweep", "combined"],
+            ".",
+            "unpublished.json",
+            &shared_flags,
+        );
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success());
         assert!(stderr.contains(cause), "{stderr}");
@@ -862,14 +911,26 @@ fn combined_replay_plans_all_lanes_before_reading_iq() {
     let ordinary = read_report(
         root,
         "ordinary.json",
-        saved_sweep_command(root, "replay-sweep", ".", "ordinary.json", &selection),
+        saved_sweep_command(
+            root,
+            &["identify", "sweep", "combined"],
+            ".",
+            "ordinary.json",
+            &selection,
+        ),
     );
     let mut shared_flags = selection.to_vec();
     shared_flags.push("--share-iq");
     let mut shared = read_report(
         root,
         "shared.json",
-        saved_sweep_command(root, "replay-sweep", ".", "shared.json", &shared_flags),
+        saved_sweep_command(
+            root,
+            &["identify", "sweep", "combined"],
+            ".",
+            "shared.json",
+            &shared_flags,
+        ),
     );
     assert_eq!(
         shared.as_object_mut().unwrap().remove("shared_iq").unwrap(),

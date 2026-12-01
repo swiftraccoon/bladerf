@@ -67,6 +67,11 @@ pub(super) struct Route {
     pub(super) tune: Option<Visit>,
 }
 
+pub(super) struct RoutedChannels {
+    pub(super) rows: Vec<Route>,
+    pub(super) skipped_channel_visits: usize,
+}
+
 /// Choose the nearest eligible visit per channel or plan all eligible visits.
 /// Routes are channel-major, with eligible visits in acquisition order and
 /// equal-offset candidates resolved in favor of the earliest visit.
@@ -75,14 +80,14 @@ pub(super) fn routes(
     protocols: &[Protocol],
     scope: ChannelScope,
     all_visits: bool,
-) -> Vec<Route> {
-    let reference = &batch.passes[0].sweep.receipt;
+) -> RoutedChannels {
+    let spectrum = &batch.passes[0].sweep.spectrum;
     let mut routes = Vec::new();
+    let mut skipped_channel_visits = 0;
     for channel in channels().filter(|channel| protocols.contains(&channel.protocol)) {
-        if scope == ChannelScope::Requested && !reference.includes_channel(channel.frequency_hz) {
+        if scope == ChannelScope::Requested && !spectrum.includes(channel.frequency_hz) {
             continue;
         }
-        let require_exact_center = scope == ChannelScope::Requested && reference.is_targeted();
         let eligible = batch.passes.iter().enumerate().flat_map(|(pass, saved)| {
             saved
                 .sweep
@@ -91,7 +96,11 @@ pub(super) fn routes(
                 .iter()
                 .enumerate()
                 .filter(move |(_, capture)| {
-                    (!require_exact_center || capture.requested_center_hz == channel.frequency_hz)
+                    (scope == ChannelScope::Eligible
+                        || spectrum.accepts_visit(
+                            channel.frequency_hz,
+                            capture.visit(saved.sweep.receipt.dwell_ms),
+                        ))
                         && channel.covered_by(capture.observed_center_hz)
                 })
                 .map(move |(tune, capture)| {
@@ -108,8 +117,12 @@ pub(super) fn routes(
         let before = routes.len();
         if all_visits {
             routes.extend(eligible.map(|(_, visit)| selected(visit)));
-        } else if let Some((_, visit)) = eligible.min() {
-            routes.push(selected(visit));
+        } else {
+            let mut candidates = 0;
+            if let Some((_, visit)) = eligible.inspect(|_| candidates += 1).min() {
+                routes.push(selected(visit));
+                skipped_channel_visits += candidates - 1;
+            }
         }
         if scope == ChannelScope::Requested && routes.len() == before {
             routes.push(Route {
@@ -118,7 +131,10 @@ pub(super) fn routes(
             });
         }
     }
-    routes
+    RoutedChannels {
+        rows: routes,
+        skipped_channel_visits,
+    }
 }
 
 /// Count decoder runs, sharing one Bluetooth LE run across a visit's channels.
@@ -226,6 +242,7 @@ mod tests {
         );
         let selected = |scope, all_visits| {
             routes(&batch, &[Protocol::Wifi], scope, all_visits)
+                .rows
                 .into_iter()
                 .filter(|route| route.channel.frequency_hz == center)
                 .map(|route| route.tune.unwrap().tune)
@@ -245,7 +262,7 @@ mod tests {
             channel_hz..channel_hz + 1,
             &[(capture_hz, capture_hz); 2],
         );
-        let planned = routes(&batch, &[Protocol::Wifi], ChannelScope::Requested, true);
+        let planned = routes(&batch, &[Protocol::Wifi], ChannelScope::Requested, true).rows;
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0].channel.frequency_hz, channel_hz);
         assert_eq!(planned[0].tune, None);

@@ -1282,10 +1282,17 @@ fn decode_frame(frame: &[u8], record: &mut PacketRecord, summary: &mut Summary) 
         summary.protected_frames += 1;
     }
     let mut details = json!({"frame_control":fc,"type":kind,"subtype":subtype,"name":name,"duration_or_id":le16(&frame[2..]),"to_ds":fc&0x0100!=0,"from_ds":fc&0x0200!=0,"more_fragments":fc&0x0400!=0,"retry":fc&0x0800!=0,"power_management":fc&0x1000!=0,"more_data":fc&0x2000!=0,"protected":protected,"order_or_ht_control":fc&0x8000!=0,"header_length":length,"receiver":address(&frame[4..10]),"payload_hex":hex(&frame[length..])});
-    if length >= 16 && !(kind == 1 && subtype == 7) {
+    // Non-DMG CF-End carries the BSSID in address 2 even when a non-AP
+    // station ends its TXOP. Wrappers and control extensions have other layouts.
+    if kind != 1 || matches!(subtype, 2..=5 | 8..=11 | 15) {
         details["transmitter"] = json!(address(&frame[10..16]));
     }
     if kind == 1 {
+        match subtype {
+            10 => details["bssid"] = details["receiver"].clone(),
+            14 | 15 => details["bssid"] = json!(address(&frame[10..16])),
+            _ => {}
+        }
         if subtype == 9 {
             details["block_ack"] =
                 observe_block_ack(&frame[length..], record, &mut summary.block_ack)?;
@@ -2237,6 +2244,33 @@ mod tests {
             .is_some()
         );
         rec
+    }
+
+    #[test]
+    fn separates_control_bssid_from_transmitter_address() {
+        let mut summary = Summary::default();
+        for (subtype, transmitter, bssid) in [
+            (6, None, None),
+            (7, None, None),
+            (10, Some(2), Some(1)),
+            (11, Some(2), None),
+            (14, None, Some(2)),
+            (15, Some(2), Some(2)),
+        ] {
+            let bytes = control_with_fcs(subtype, &[]);
+            let frame = analyze_control(&bytes, &mut summary).frame.unwrap();
+            let address = |last| format!("02:00:00:00:00:{last:02x}");
+            assert_eq!(
+                frame["transmitter"],
+                json!(transmitter.map(address)),
+                "subtype {subtype}"
+            );
+            assert_eq!(
+                frame["bssid"],
+                json!(bssid.map(address)),
+                "subtype {subtype}"
+            );
+        }
     }
 
     fn management_with_fcs(frame_control: u16, payload: &[u8]) -> Vec<u8> {

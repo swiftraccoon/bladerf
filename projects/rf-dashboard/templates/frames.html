@@ -1,0 +1,30 @@
+<section id="packets" class="observations card packet-feed" aria-labelledby="packet-title">
+  <header class="card-heading"><div><h2 id="packet-title">Packet inspector</h2><p>Recent decoded records. Browse the <a href="/archive">archive</a> for the full saved data.</p></div>
+    <div class="feed-tools"><span class="log-size">{% if hidden_frames > 0 %}{{ retained_frames }} visible · {{ hidden_frames }} hidden{% else %}{{ retained_frames }} retained{% endif %}</span>
+    {% if editor.is_none() %}<a href="/?signal={{ filter_field }}&amp;page={{ current }}&amp;pause={{ paused }}&amp;edit_types=true#type-filters">Hide transmission types{% if hidden_types > 0 %} ({{ hidden_types }}){% endif %}</a>{% endif %}
+    {% if editor.is_none() && (running || paused) %}{% if paused %}<a href="/?signal={{ filter_field }}&amp;page={{ current }}#packets">Resume updates</a>{% else %}<a href="/?signal={{ filter_field }}&amp;page={{ current }}&amp;pause=true#packets">Pause packet updates</a>{% endif %}{% endif %}</div>
+  </header>
+  <nav class="frame-filters" aria-label="Filter packet records by signal">
+    <a href="/?signal=all&amp;pause={{ paused }}#packets"{% if filter_name.is_none() %} aria-current="true"{% endif %}>All signals</a>
+    {% for signal in signals %}{% if signal.selected && (signal.session_count(counts) > 0 || signal.field == filter_field) %}
+    <a href="/?signal={{ signal.field }}&amp;pause={{ paused }}#packets"{% if signal.field == filter_field %} aria-current="true"{% endif %}><span>{{ signal.name }}</span><small>{{ signal.session_count(counts) }} decoded</small></a>
+    {% endif %}{% endfor %}
+  </nav>
+  {% if let Some(form) = editor %}{% include "type-filters.html" %}{% endif %}
+  {% if frames.is_empty() && hidden_frames > 0 %}<p class="empty-log">Your filters hide all {{ hidden_frames }} recent records in this view.</p>
+  {% else if frames.is_empty() %}<p class="empty-log">{% if let Some(name) = filter_name %}No retained records for {{ name }}.{% else %}No packet details received{% if running %} yet{% endif %}.{% endif %}</p>
+  {% else %}
+  <table class="frame-table"><caption class="sr-only">Retained transmitter and message data</caption>
+  <thead><tr><th scope="col">Signal</th><th scope="col">Transmitter / source</th><th scope="col">Message or frame data</th></tr></thead><tbody>
+  {% for row in frames %}<tr data-kind="{{ row.frame.kind.key() }}">
+    <th scope="row" data-label="Signal"><b>{{ row.frame.kind.label() }}</b><small>{{ row.frequency }} · Report {{ row.report }}</small></th>
+    <td data-label="Transmitter / source">{% if let Some(tx) = row.frame.transmitter %}<code>{{ tx }}</code>{% else %}<span class="unreported">Unavailable</span>{% endif %}</td>
+    <td data-label="Message / data"><span class="frame-message">{{ row.frame.message }}</span>{% if row.frame.detail.is_some() %}<a class="record-link" href="/record/{{ session_id }}/{{ row.report }}/{{ row.index }}?signal={{ filter_field }}&amp;page={{ current }}&amp;pause={{ paused }}">Inspect record</a>{% endif %}</td>
+  </tr>{% endfor %}
+  </tbody></table>
+  {% if pages > 1 %}<nav class="pagination" aria-label="Packet pages">
+    {% if current > 1 %}<a href="/?signal={{ filter_field }}&amp;page={{ current - 1 }}&amp;pause=true#packets">Newer records</a>{% endif %}
+    <span>Page {{ current }} of {{ pages }}</span>
+    {% if current < pages %}<a href="/?signal={{ filter_field }}&amp;page={{ current + 1 }}&amp;pause=true#packets">Older records</a>{% endif %}
+  </nav>{% endif %}{% endif %}
+</section>

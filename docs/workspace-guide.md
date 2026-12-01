@@ -36,6 +36,10 @@ uses that default member.
 
 ## Monitoring projects
 
+The [RF dashboard](../projects/rf-dashboard/README.md) starts live RX1 sessions
+from a desktop or phone. Select individual decoders and tuning frequencies,
+follow acquisition and inspect reported transmitters, messages and frame data.
+
 The [Bluetooth monitor](../projects/bluetooth-monitor) provides passive BLE and
 Classic Bluetooth capture, Wireshark-compatible files, decoded JSON records,
 and independent BLE CRC validation. Its guide describes decoder setup, receive

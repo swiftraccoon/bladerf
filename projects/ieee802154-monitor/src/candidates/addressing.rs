@@ -13,6 +13,9 @@ use serde::{Serialize, Serializer};
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum Observation {
     Observed {
+        /// Offset after the address fields, measured from the start of the PSDU.
+        #[serde(skip)]
+        addressing_end: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         destination_pan_id: Option<u16>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +107,7 @@ fn modern_pan_presence(destination: Mode, source: Mode, compressed: bool) -> (bo
 /// `control` is the decoded Frame Control value. A complete observation
 /// describes the layout through the last address field.
 pub(super) fn observe(mut fields: &[u8], control: u16) -> Observation {
+    let field_bytes = fields.len();
     let frame_type = control & 0x7;
     if frame_type > 3 {
         return Observation::UnsupportedFrameType;
@@ -159,6 +163,7 @@ pub(super) fn observe(mut fields: &[u8], control: u16) -> Observation {
         return Observation::TruncatedAddressingFields;
     };
     Observation::Observed {
+        addressing_end: 2 + field_bytes - fields.len(),
         destination_pan_id,
         destination_address,
         source_pan_id,
@@ -218,6 +223,7 @@ mod tests {
         assert_eq!(
             observe(&fields, control),
             Observation::Observed {
+                addressing_end: fields.len(),
                 destination_pan_id,
                 destination_address,
                 source_pan_id,

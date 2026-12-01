@@ -79,6 +79,9 @@ impl Replayer {
                     center_hz,
                     profile,
                     &evidence.cells,
+                    self.decode_sib1,
+                    self.decode_paging,
+                    self.decode_system_information,
                     stop,
                 )?);
             }

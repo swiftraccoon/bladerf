@@ -24,8 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+pub(crate) use bladerf_sweep::CompletedOperation;
+use bladerf_sweep::{RecordedVisit, SweepRequest};
 use nix::sys::statvfs::statvfs;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::lora::decode::{DEFAULT_WORKER, Worker};
 use crate::signal_profile::SignalProfile;
@@ -276,12 +278,8 @@ impl SpectrumOutput {
 
 #[derive(Serialize)]
 struct Tune {
-    directory: String,
-    requested_center_hz: u64,
-    observed_center_hz: u64,
-    observed_bands: [plan::Band; 2],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dwell_ms: Option<u64>,
+    #[serde(flatten)]
+    visit: RecordedVisit,
     #[serde(skip_serializing_if = "Option::is_none")]
     sample_timing: Option<receiver::SampleTiming>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
@@ -300,25 +298,11 @@ struct TuneRequest {
     settings: acquisition::Settings,
 }
 
-/// A terminal sweep operation and its frequency coverage contract.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub(crate) enum CompletedOperation {
-    #[serde(rename = "sequential_rf_sweep")]
-    Sequential,
-    #[serde(rename = "targeted_rf_sweep")]
-    Targeted,
-}
-
 #[derive(Serialize)]
 struct CompletedSweep<'a> {
     schema_version: u32,
-    operation: CompletedOperation,
-    lower_hz: u64,
-    upper_hz: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    requested_bands: Option<&'a [plan::Band]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    requested_band_dwells: Option<&'a [plan::BandDwell]>,
+    #[serde(flatten)]
+    request: SweepRequest,
     antenna: u8,
     gain_db: f64,
     dwell_ms: u64,
@@ -361,15 +345,17 @@ impl<'a> CompletedSweep<'a> {
         let iq_bytes = plan.planned_iq_bytes / plan.passes() as u64;
         Self {
             schema_version: 1,
-            operation: if plan.is_targeted() {
-                CompletedOperation::Targeted
-            } else {
-                CompletedOperation::Sequential
+            request: SweepRequest {
+                operation: if plan.is_targeted() {
+                    CompletedOperation::Targeted
+                } else {
+                    CompletedOperation::Sequential
+                },
+                lower_hz: plan.lower_hz,
+                upper_hz: plan.upper_hz,
+                requested_bands: plan.requested_bands.clone(),
+                requested_band_dwells: plan.requested_band_dwells.clone(),
             },
-            lower_hz: plan.lower_hz,
-            upper_hz: plan.upper_hz,
-            requested_bands: plan.requested_bands.as_deref(),
-            requested_band_dwells: plan.requested_band_dwells.as_deref(),
             antenna: settings.antenna,
             gain_db: settings.gain,
             dwell_ms: plan.dwell_ms,
@@ -558,6 +544,15 @@ pub(crate) fn run(root: &Path, args: Args, stop: &AtomicBool) -> Result<()> {
     }
     let start = Instant::now();
     let capture = native::capture(root, &program, &output, &requests, &plan, stop);
+    // Native acquisition has reaped the receiver process. The files can now
+    // be verified and replayed while another visit owns RX1.
+    if capture.is_ok() && antenna == 1 && replay_profile.is_some() {
+        publish_receipt(
+            &output,
+            "receiver-released.json",
+            &serde_json::json!({"schema_version": 1, "operation": "rx1_capture_released"}),
+        )?;
+    }
     let run = CaptureRun {
         output: &output,
         plan: &plan,
@@ -661,7 +656,7 @@ fn verify_coverage(plan: &plan::Plan, tunes: &[Tune], output: &Path) -> Result<(
             .verify(
                 tunes
                     .iter()
-                    .map(|tune| (tune.requested_center_hz, tune.observed_bands)),
+                    .map(|tune| (tune.visit.requested_center_hz, tune.visit.observed_bands)),
             )
             .with_context(|| {
                 format!("verify activity follow-up geometry in {}", output.display())
@@ -674,12 +669,12 @@ fn verify_coverage(plan: &plan::Plan, tunes: &[Tune], output: &Path) -> Result<(
             .enumerate()
         {
             priority
-                .verify(
-                    group
-                        .iter()
-                        .take(priority_count)
-                        .map(|tune| (tune.observed_bands, tune.dwell_ms.unwrap_or(plan.dwell_ms))),
-                )
+                .verify(group.iter().take(priority_count).map(|tune| {
+                    (
+                        tune.visit.observed_bands,
+                        tune.visit.dwell_ms.unwrap_or(plan.dwell_ms),
+                    )
+                }))
                 .with_context(|| {
                     format!(
                         "verify priority group {} in {}",
@@ -694,9 +689,12 @@ fn verify_coverage(plan: &plan::Plan, tunes: &[Tune], output: &Path) -> Result<(
             bands,
             plan.requested_band_dwells.as_deref().unwrap_or_default(),
             plan.dwell_ms,
-            tunes
-                .iter()
-                .map(|tune| (tune.observed_bands, tune.dwell_ms.unwrap_or(plan.dwell_ms))),
+            tunes.iter().map(|tune| {
+                (
+                    tune.visit.observed_bands,
+                    tune.visit.dwell_ms.unwrap_or(plan.dwell_ms),
+                )
+            }),
         )
         .with_context(|| {
             format!(
@@ -710,7 +708,7 @@ fn verify_coverage(plan: &plan::Plan, tunes: &[Tune], output: &Path) -> Result<(
             || plan::covers(
                 plan.lower_hz,
                 plan.upper_hz,
-                tunes.iter().flat_map(|tune| tune.observed_bands)
+                tunes.iter().flat_map(|tune| tune.visit.observed_bands)
             ),
         "observed sweep has a frequency coverage gap; evidence in {}",
         output.display()
@@ -803,11 +801,13 @@ impl TuneRequest {
         };
         let observed_center_hz = recording.center_hz();
         Ok(Tune {
-            directory: self.directory.clone(),
-            requested_center_hz: self.settings.center,
-            observed_center_hz,
-            observed_bands: plan::observed_bands(observed_center_hz, 0),
-            dwell_ms: plan.dwell_ms_by_center.get(&self.settings.center).copied(),
+            visit: RecordedVisit {
+                directory: self.directory.clone(),
+                requested_center_hz: self.settings.center,
+                observed_center_hz,
+                observed_bands: plan::observed_bands(observed_center_hz, 0),
+                dwell_ms: plan.dwell_ms_by_center.get(&self.settings.center).copied(),
+            },
             sample_timing,
             spectrum,
         })

@@ -15,11 +15,8 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use crate::dsp::{Iq, Iq16, SensorChannel, SensorChannelPair};
-use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
 use crate::spectrum::CENTER_GUARD_HZ;
-use crate::{
-    MAX_CENTER_HZ, MAX_SAMPLES, MIN_CENTER_HZ, SAMPLE_RATE, file_pin, private_output, receiver,
-};
+use crate::{MAX_SAMPLES, SAMPLE_RATE, file_pin, private_output, receiver};
 
 /// Nominal center of the supported North American OOK sensor channel.
 pub(crate) const DEFAULT_CHANNEL_HZ: u64 = 433_920_000;
@@ -57,6 +54,9 @@ enum Reading {
         id: u16,
         channel: u8,
         message_type: u8,
+        battery_ok: bool,
+        wind_rotations_per_four_seconds: u8,
+        reading: acurite::Weather,
         #[serde(skip)]
         sequence: u8,
     },
@@ -66,17 +66,30 @@ enum Reading {
         channel: u8,
         #[serde(skip)]
         body: [u8; 7],
+        battery_ok: bool,
+        temperature_deci_c: i16,
+        humidity_percent: Option<u8>,
     },
     #[serde(rename = "acurite_atlas")]
     AcuriteAtlas {
         id: u16,
         channel: u8,
         message_type: u8,
+        battery_ok: bool,
+        wind_mph: u8,
+        reading: acurite::Weather,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lightning: Option<acurite::Lightning>,
         #[serde(skip)]
         sequence: u8,
     },
     #[serde(rename = "lacrosse_tx141th_bv2")]
-    LaCrosse { id: u8, channel: u8 },
+    LaCrosse {
+        id: u8,
+        channel: u8,
+        temperature_deci_c: i16,
+        humidity_percent: u8,
+    },
     #[serde(rename = "govee_h5054")]
     GoveeH5054(govee::H5054),
     #[serde(rename = "oregon_thgr122n")]
@@ -230,9 +243,7 @@ impl Channel {
     }
 
     fn covers(self, width: u64) -> bool {
-        let readback_range = (MIN_CENTER_HZ - ACQUISITION_CENTER_TOLERANCE_HZ)
-            ..=(MAX_CENTER_HZ + ACQUISITION_CENTER_TOLERANCE_HZ);
-        if !readback_range.contains(&self.center_hz) || self.channel_hz == 0 {
+        if !receiver::valid_center_readback(self.center_hz) || self.channel_hz == 0 {
             return false;
         }
         let offset = self.center_hz.abs_diff(self.channel_hz);

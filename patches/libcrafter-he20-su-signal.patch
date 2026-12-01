@@ -116,7 +116,7 @@
      let mut state = 255u8;
      for &bit in bits {
          let feedback = (state >> 7) ^ bit;
---- a/crafter/src/radio/wifi/ofdm/he_su.rs
+--- /dev/null
 +++ b/crafter/src/radio/wifi/ofdm/he_su.rs
 @@ -0,0 +1,193 @@
 +//! HE20 SU SIG-A observation after legacy OFDM acquisition.

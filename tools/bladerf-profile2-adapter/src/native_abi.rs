@@ -14,7 +14,7 @@
 //! readback and synchronous RX. The device-free fixture worker models those
 //! operations with deterministic calls.
 
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "this module calls the pinned libbladeRF C ABI")]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -637,7 +637,11 @@ impl LoaderCalls for LoaderDynamicCalls {
         // SAFETY: The handle is live in the safe worker's pre-dispatch state.
         // Copy the borrowed string before another library call.
         let name = unsafe { (self.functions.get_board_name)(handle.0.as_ptr()) };
-        (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_bytes().to_vec())
+        (!name.is_null()).then(|| {
+            // SAFETY: libbladeRF returns a NUL-terminated board name for this
+            // live handle. Copy its bytes while the handle and library are live.
+            unsafe { CStr::from_ptr(name) }.to_bytes().to_vec()
+        })
     }
 
     fn get_fpga_size(&mut self, handle: Self::Handle, size: &mut c_int) -> c_int {
@@ -1322,7 +1326,11 @@ impl NativeCalls for DynamicCalls {
         // SAFETY: The live device returns a borrowed C string or null. Copy it
         // before making another library call.
         let name = unsafe { (self.functions.get_board_name)(handle.as_ptr()) };
-        (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_bytes().to_vec())
+        (!name.is_null()).then(|| {
+            // SAFETY: libbladeRF returns a NUL-terminated board name for this
+            // live handle. Copy its bytes while the handle and library are live.
+            unsafe { CStr::from_ptr(name) }.to_bytes().to_vec()
+        })
     }
 
     fn get_fpga_size(&mut self, handle: Self::Handle, size: &mut c_int) -> c_int {
@@ -2013,19 +2021,21 @@ unsafe fn inspect_symbols(
     // SAFETY: Each type is the pinned C declaration for its named symbol. The
     // function pointers remain valid because `library` is borrowed for this
     // entire inspection.
-    let functions = NativeFunctions {
-        version: unsafe { require_symbol(library, b"bladerf_version\0") }?,
-        open: unsafe { require_symbol(library, b"bladerf_open\0") }?,
-        close: unsafe { require_symbol(library, b"bladerf_close\0") }?,
-        strerror: unsafe { require_symbol(library, b"bladerf_strerror\0") }?,
-        get_serial: unsafe { require_symbol(library, b"bladerf_get_serial_struct\0") }?,
-        get_board_name: unsafe { require_symbol(library, b"bladerf_get_board_name\0") }?,
-        get_fpga_size: unsafe { require_symbol(library, b"bladerf_get_fpga_size\0") }?,
-        is_fpga_configured: unsafe { require_symbol(library, b"bladerf_is_fpga_configured\0") }?,
-        get_fpga_source: unsafe { require_symbol(library, b"bladerf_get_fpga_source\0") }?,
-        fpga_version: unsafe { require_symbol(library, b"bladerf_fpga_version\0") }?,
-        wishbone_read: unsafe { require_symbol(library, b"bladerf_wishbone_master_read\0") }?,
-        wishbone_write: unsafe { require_symbol(library, b"bladerf_wishbone_master_write\0") }?,
+    let functions = unsafe {
+        NativeFunctions {
+            version: require_symbol(library, b"bladerf_version\0")?,
+            open: require_symbol(library, b"bladerf_open\0")?,
+            close: require_symbol(library, b"bladerf_close\0")?,
+            strerror: require_symbol(library, b"bladerf_strerror\0")?,
+            get_serial: require_symbol(library, b"bladerf_get_serial_struct\0")?,
+            get_board_name: require_symbol(library, b"bladerf_get_board_name\0")?,
+            get_fpga_size: require_symbol(library, b"bladerf_get_fpga_size\0")?,
+            is_fpga_configured: require_symbol(library, b"bladerf_is_fpga_configured\0")?,
+            get_fpga_source: require_symbol(library, b"bladerf_get_fpga_source\0")?,
+            fpga_version: require_symbol(library, b"bladerf_fpga_version\0")?,
+            wishbone_read: require_symbol(library, b"bladerf_wishbone_master_read\0")?,
+            wishbone_write: require_symbol(library, b"bladerf_wishbone_master_write\0")?,
+        }
     };
 
     let mut raw_version = BladeRfVersion {
@@ -2046,6 +2056,7 @@ unsafe fn inspect_symbols(
         // are also required, but preflight deliberately invokes none of these
         // device-facing functions.
         unsafe { ensure_loader_required_symbols(library) }?;
+        // SAFETY: The pinned bladerf_load_fpga declaration matches LoadFpgaFn.
         let _load_fpga: LoadFpgaFn = unsafe { require_symbol(library, b"bladerf_load_fpga\0") }?;
     }
 
@@ -2078,8 +2089,7 @@ unsafe fn inspect_loader_symbols(
     // SAFETY: These are the pinned declarations already required above. The
     // returned pointers remain valid because `LoaderDynamicCalls` retains this
     // exact `Library` for longer than the function table and device handle.
-    let load_fpga = unsafe { require_symbol(library, b"bladerf_load_fpga\0") }?;
-    Ok((
+    let functions = unsafe {
         LoaderFunctions {
             open: common.open,
             close: common.close,
@@ -2087,33 +2097,33 @@ unsafe fn inspect_loader_symbols(
             get_serial: common.get_serial,
             get_board_name: common.get_board_name,
             get_fpga_size: common.get_fpga_size,
-            load_fpga,
-            device_speed: unsafe { require_symbol(library, b"bladerf_device_speed\0") }?,
-            get_bias_tee: unsafe { require_symbol(library, b"bladerf_get_bias_tee\0") }?,
+            load_fpga: require_symbol(library, b"bladerf_load_fpga\0")?,
+            device_speed: require_symbol(library, b"bladerf_device_speed\0")?,
+            get_bias_tee: require_symbol(library, b"bladerf_get_bias_tee\0")?,
             is_fpga_configured: common.is_fpga_configured,
             get_fpga_source: common.get_fpga_source,
             fpga_version: common.fpga_version,
             wishbone_read: common.wishbone_read,
             wishbone_write: common.wishbone_write,
-            set_frequency: unsafe { require_symbol(library, b"bladerf_set_frequency\0") }?,
-            get_frequency: unsafe { require_symbol(library, b"bladerf_get_frequency\0") }?,
-            set_sample_rate: unsafe { require_symbol(library, b"bladerf_set_sample_rate\0") }?,
-            get_sample_rate: unsafe { require_symbol(library, b"bladerf_get_sample_rate\0") }?,
-            set_bandwidth: unsafe { require_symbol(library, b"bladerf_set_bandwidth\0") }?,
-            get_bandwidth: unsafe { require_symbol(library, b"bladerf_get_bandwidth\0") }?,
-            set_gain_mode: unsafe { require_symbol(library, b"bladerf_set_gain_mode\0") }?,
-            get_gain_mode: unsafe { require_symbol(library, b"bladerf_get_gain_mode\0") }?,
-            set_gain: unsafe { require_symbol(library, b"bladerf_set_gain\0") }?,
-            get_gain: unsafe { require_symbol(library, b"bladerf_get_gain\0") }?,
-            get_loopback: unsafe { require_symbol(library, b"bladerf_get_loopback\0") }?,
-            set_rx_mux: unsafe { require_symbol(library, b"bladerf_set_rx_mux\0") }?,
-            get_rx_mux: unsafe { require_symbol(library, b"bladerf_get_rx_mux\0") }?,
-            sync_config: unsafe { require_symbol(library, b"bladerf_sync_config\0") }?,
-            enable_module: unsafe { require_symbol(library, b"bladerf_enable_module\0") }?,
-            sync_rx: unsafe { require_symbol(library, b"bladerf_sync_rx\0") }?,
-        },
-        version,
-    ))
+            set_frequency: require_symbol(library, b"bladerf_set_frequency\0")?,
+            get_frequency: require_symbol(library, b"bladerf_get_frequency\0")?,
+            set_sample_rate: require_symbol(library, b"bladerf_set_sample_rate\0")?,
+            get_sample_rate: require_symbol(library, b"bladerf_get_sample_rate\0")?,
+            set_bandwidth: require_symbol(library, b"bladerf_set_bandwidth\0")?,
+            get_bandwidth: require_symbol(library, b"bladerf_get_bandwidth\0")?,
+            set_gain_mode: require_symbol(library, b"bladerf_set_gain_mode\0")?,
+            get_gain_mode: require_symbol(library, b"bladerf_get_gain_mode\0")?,
+            set_gain: require_symbol(library, b"bladerf_set_gain\0")?,
+            get_gain: require_symbol(library, b"bladerf_get_gain\0")?,
+            get_loopback: require_symbol(library, b"bladerf_get_loopback\0")?,
+            set_rx_mux: require_symbol(library, b"bladerf_set_rx_mux\0")?,
+            get_rx_mux: require_symbol(library, b"bladerf_get_rx_mux\0")?,
+            sync_config: require_symbol(library, b"bladerf_sync_config\0")?,
+            enable_module: require_symbol(library, b"bladerf_enable_module\0")?,
+            sync_rx: require_symbol(library, b"bladerf_sync_rx\0")?,
+        }
+    };
+    Ok((functions, version))
 }
 
 fn validate_version(version: NativeLibraryVersion) -> Result<NativeLibraryVersion> {

@@ -1,0 +1,13 @@
+[package]
+name = "bladerf-worker-process"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Process group supervision and bounded pipe-worker completion for bladeRF IPC"
+
+[target.'cfg(unix)'.dependencies]
+nix = { default-features = false, features = ["process", "signal"], version = "0.31" }
+
+[lints]
+workspace = true

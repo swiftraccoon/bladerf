@@ -6,15 +6,18 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Passive bladeRF Bluetooth capture and independent BLE packet validation"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 bladerf-remote-id = { path = "../../crates/bladerf-remote-id" }
-chrono = { default-features = false, features = ["clock", "std"], version = "0.4" }
 clap = { features = ["derive"], version = "4.5" }
 ctrlc = { features = ["termination"], version = "3.4" }
 serde = { features = ["derive"], version = "1" }
 serde_json = "1"
 sha2 = "0.10"
+time.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

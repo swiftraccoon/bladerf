@@ -32,25 +32,11 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use nix::errno::Errno;
-#[cfg(unix)]
-use nix::sys::signal::{Signal, killpg};
-#[cfg(any(
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "haiku",
-    all(target_os = "linux", not(target_env = "uclibc")),
-))]
-use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-#[cfg(unix)]
-use nix::unistd::Pid;
-
+use bladerf_worker_process::{ChildGroup, IoWorker, JoinError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -223,7 +209,10 @@ pub fn write_frame<W: Write, T: Serialize + ?Sized>(
         }
         return Err(FrameError::Serialize(error));
     }
-    let length = u32::try_from(payload.bytes.len()).expect("frame bound fits u32");
+    let length = u32::try_from(payload.bytes.len()).map_err(|_| FrameError::FrameTooLarge {
+        length: payload.bytes.len(),
+        maximum: MAX_FRAME_BYTES,
+    })?;
     writer.write_all(&length.to_le_bytes())?;
     writer.write_all(&payload.bytes)?;
     writer.flush()?;
@@ -879,6 +868,39 @@ pub enum SessionState {
     Closed,
 }
 
+// Only the two phases that validate settings or capture extents carry a plan.
+// The serialized state names remain a property of the wire protocol.
+#[derive(Clone, Copy, Debug)]
+enum ClientPhase {
+    Ready,
+    CustomUnverified,
+    CustomVerified,
+    ReceiveConfigured(ReceivePlan),
+    ReceiveActive(ReceivePlan),
+    CaptureComplete,
+    ReceiveStopped,
+    StockUnverified,
+    StockVerified,
+    Closed,
+}
+
+impl ClientPhase {
+    const fn state(self) -> SessionState {
+        match self {
+            Self::Ready => SessionState::Ready,
+            Self::CustomUnverified => SessionState::CustomUnverified,
+            Self::CustomVerified => SessionState::CustomVerified,
+            Self::ReceiveConfigured(_) => SessionState::ReceiveConfigured,
+            Self::ReceiveActive(_) => SessionState::ReceiveActive,
+            Self::CaptureComplete => SessionState::CaptureComplete,
+            Self::ReceiveStopped => SessionState::ReceiveStopped,
+            Self::StockUnverified => SessionState::StockUnverified,
+            Self::StockVerified => SessionState::StockVerified,
+            Self::Closed => SessionState::Closed,
+        }
+    }
+}
+
 /// Operation carried by one session [`Request`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "kind")]
@@ -1422,12 +1444,6 @@ fn validate_timeout(timeout: Duration) -> Result<(), ClientError> {
 
 type WorkerTask = Box<dyn FnOnce(&mut ChildStdin, &mut ChildStdout) + Send + 'static>;
 
-#[derive(Clone, Copy)]
-enum WorkerCompletion {
-    Completed,
-    Panicked,
-}
-
 enum WorkerFailure {
     Frame(FrameError),
     EndOfStream(&'static str),
@@ -1441,75 +1457,6 @@ fn io_worker(mut input: ChildStdin, mut output: ChildStdout, tasks: Receiver<Wor
     while let Ok(task) = tasks.recv() {
         task(&mut input, &mut output);
     }
-}
-
-fn configure_private_process_group(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-}
-
-fn missing_process(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(Errno::ESRCH as i32)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn signal_private_process_group(process_group: u32, diagnostics: &mut Vec<String>) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(process_group) = i32::try_from(process_group) else {
-            diagnostics.push("process-group identifier exceeds platform range".to_owned());
-            return false;
-        };
-        match killpg(Pid::from_raw(process_group), Signal::SIGKILL) {
-            Ok(()) | Err(Errno::ESRCH) => true,
-            Err(error) => {
-                diagnostics.push(format!("signal child process group: {error}"));
-                false
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (process_group, diagnostics);
-        true
-    }
-}
-
-fn kill_and_reap(child: &mut Child, diagnostics: &mut Vec<String>) -> bool {
-    if let Err(error) = child.kill()
-        && !missing_process(&error)
-    {
-        diagnostics.push(format!("kill child directly: {error}"));
-    }
-    match child.wait() {
-        Ok(_) => true,
-        Err(error) => {
-            diagnostics.push(format!("reap child: {error}"));
-            false
-        }
-    }
-}
-
-fn force_reap(child: &mut Child, process_group: u32) -> Option<String> {
-    let mut diagnostics = Vec::new();
-    let _ = signal_private_process_group(process_group, &mut diagnostics);
-    let _ = kill_and_reap(child, &mut diagnostics);
-    (!diagnostics.is_empty()).then(|| diagnostics.join("; "))
 }
 
 fn with_cleanup(primary: ClientError, cleanup: Option<String>) -> ClientError {
@@ -1694,17 +1641,13 @@ fn validate_capture_started(
 /// [`Self::spawn`] returns an unsupported [`ClientError::Spawn`] before process
 /// creation rather than risk signaling a reused process-group identifier.
 pub struct SessionClient {
-    child: Option<Child>,
+    child: ChildGroup,
     tasks: Option<SyncSender<WorkerTask>>,
-    worker: Option<JoinHandle<()>>,
-    worker_completion: Option<Receiver<WorkerCompletion>>,
-    process_group: u32,
-    process_group_active: bool,
+    worker: IoWorker,
     timeout: Duration,
     next_id: u64,
-    state: SessionState,
+    phase: ClientPhase,
     terminal: bool,
-    plan: Option<ReceivePlan>,
     cleanup_confirmed: bool,
     cleanup_diagnostic: Option<String>,
 }
@@ -1714,9 +1657,8 @@ impl fmt::Debug for SessionClient {
         f.debug_struct("SessionClient")
             .field("timeout", &self.timeout)
             .field("next_id", &self.next_id)
-            .field("state", &self.state)
+            .field("phase", &self.phase)
             .field("terminal", &self.terminal)
-            .field("plan", &self.plan)
             .field("cleanup_confirmed", &self.cleanup_confirmed)
             .finish_non_exhaustive()
     }
@@ -1753,57 +1695,40 @@ impl SessionClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        configure_private_process_group(&mut command);
-        let mut child = command.spawn().map_err(ClientError::Spawn)?;
-        let process_group = child.id();
-        let Some(input) = child.stdin.take() else {
-            let cleanup = force_reap(&mut child, process_group);
+        let mut child = ChildGroup::spawn(&mut command).map_err(ClientError::Spawn)?;
+        let Some(input) = child.take_stdin() else {
+            let cleanup = child.terminate().err().map(|error| error.to_string());
             return Err(with_cleanup(
                 ClientError::MissingPipe { name: "stdin" },
                 cleanup,
             ));
         };
-        let Some(output) = child.stdout.take() else {
+        let Some(output) = child.take_stdout() else {
             drop(input);
-            let cleanup = force_reap(&mut child, process_group);
+            let cleanup = child.terminate().err().map(|error| error.to_string());
             return Err(with_cleanup(
                 ClientError::MissingPipe { name: "stdout" },
                 cleanup,
             ));
         };
         let (task_sender, task_receiver) = mpsc::sync_channel(1);
-        let (completion_sender, completion_receiver) = mpsc::sync_channel(1);
-        let worker = match thread::Builder::new()
-            .name("profile2-session-io".to_owned())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    io_worker(input, output, task_receiver);
-                }));
-                let completion = if outcome.is_ok() {
-                    WorkerCompletion::Completed
-                } else {
-                    WorkerCompletion::Panicked
-                };
-                let _ = completion_sender.try_send(completion);
-            }) {
+        let worker = match IoWorker::spawn("profile2-session-io", move || {
+            io_worker(input, output, task_receiver)
+        }) {
             Ok(worker) => worker,
             Err(error) => {
-                let cleanup = force_reap(&mut child, process_group);
+                let cleanup = child.terminate().err().map(|error| error.to_string());
                 return Err(with_cleanup(ClientError::WorkerSpawn(error), cleanup));
             }
         };
         let mut client = Self {
-            child: Some(child),
+            child,
             tasks: Some(task_sender),
-            worker: Some(worker),
-            worker_completion: Some(completion_receiver),
-            process_group,
-            process_group_active: true,
+            worker,
             timeout: transaction_timeout,
             next_id: 1,
-            state: SessionState::Ready,
+            phase: ClientPhase::Ready,
             terminal: false,
-            plan: None,
             cleanup_confirmed: false,
             cleanup_diagnostic: None,
         };
@@ -1824,7 +1749,7 @@ impl SessionClient {
     /// Last state confirmed by an exact successful response.
     #[must_use]
     pub const fn state(&self) -> SessionState {
-        self.state
+        self.phase.state()
     }
     /// Whether this client can never publish another request.
     #[must_use]
@@ -1854,7 +1779,7 @@ impl SessionClient {
             "load profile-2",
             RequestOperation::LoadProfile2 {},
             SessionState::Ready,
-            SessionState::CustomUnverified,
+            ClientPhase::CustomUnverified,
         )
     }
 
@@ -1867,7 +1792,7 @@ impl SessionClient {
             "verify profile-2",
             RequestOperation::VerifyProfile2 {},
             SessionState::CustomUnverified,
-            SessionState::CustomVerified,
+            ClientPhase::CustomVerified,
         )
     }
 
@@ -1934,8 +1859,7 @@ impl SessionClient {
                 state: SessionState::ReceiveConfigured,
                 readback,
             } if configured_matches(plan, readback) => {
-                self.state = SessionState::ReceiveConfigured;
-                self.plan = Some(plan);
+                self.phase = ClientPhase::ReceiveConfigured(plan);
                 Ok(readback)
             }
             actual => self.fail(ClientError::Protocol {
@@ -1950,10 +1874,11 @@ impl SessionClient {
     /// # Errors
     /// Returns [`ClientError`] on wrong state, readback mismatch, or transport failure.
     pub fn start_receive(&mut self) -> Result<ActiveReceiveReadback, ClientError> {
-        self.require_state("start receive", "ReceiveConfigured", |state| {
-            state == SessionState::ReceiveConfigured
-        })?;
-        let plan = self.plan.expect("ReceiveConfigured retains a plan");
+        let plan =
+            self.require_phase("start receive", "ReceiveConfigured", |phase| match phase {
+                ClientPhase::ReceiveConfigured(plan) => Some(plan),
+                _ => None,
+            })?;
         let request_id = self.next_id;
         match self.exchange(RequestOperation::StartReceive {})? {
             ResponseKind::Active {
@@ -1962,7 +1887,7 @@ impl SessionClient {
             } if configured_matches(plan, readback.configured())
                 && readback.gain_db() == plan.gain_db() =>
             {
-                self.state = SessionState::ReceiveActive;
+                self.phase = ClientPhase::ReceiveActive(plan);
                 Ok(readback)
             }
             actual => self.fail(ClientError::Protocol {
@@ -1989,11 +1914,15 @@ impl SessionClient {
         &mut self,
         sink: W,
     ) -> Result<(CaptureReport, W), ClientError> {
-        self.require_state("capture receive data", "ReceiveActive", |state| {
-            state == SessionState::ReceiveActive
-        })?;
+        let plan = self.require_phase(
+            "capture receive data",
+            "ReceiveActive",
+            |phase| match phase {
+                ClientPhase::ReceiveActive(plan) => Some(plan),
+                _ => None,
+            },
+        )?;
         self.check_request_allowance()?;
-        let plan = self.plan.expect("ReceiveActive retains a plan");
         let expected_samples = plan.expected_transport_samples();
         let expected_bytes = plan.expected_raw_bytes();
         let request_id = self.next_id;
@@ -2059,7 +1988,7 @@ impl SessionClient {
             Ok(report) => report,
             Err(error) => return self.fail(error),
         };
-        self.state = SessionState::CaptureComplete;
+        self.phase = ClientPhase::CaptureComplete;
         self.next_id += 1;
         self.terminal = false;
         Ok((report, success.sink))
@@ -2086,7 +2015,7 @@ impl SessionClient {
             ResponseKind::State {
                 state: SessionState::ReceiveStopped,
             } => {
-                self.state = SessionState::ReceiveStopped;
+                self.phase = ClientPhase::ReceiveStopped;
                 Ok(())
             }
             actual => self.fail(ClientError::Protocol {
@@ -2119,8 +2048,7 @@ impl SessionClient {
             ResponseKind::State {
                 state: SessionState::StockUnverified,
             } => {
-                self.state = SessionState::StockUnverified;
-                self.plan = None;
+                self.phase = ClientPhase::StockUnverified;
                 Ok(())
             }
             actual => self.fail(ClientError::Protocol {
@@ -2139,7 +2067,7 @@ impl SessionClient {
             "verify stock",
             RequestOperation::VerifyStock {},
             SessionState::StockUnverified,
-            SessionState::StockVerified,
+            ClientPhase::StockVerified,
         )
     }
 
@@ -2165,18 +2093,23 @@ impl SessionClient {
                 });
             }
         }
-        self.state = SessionState::Closed;
+        self.phase = ClientPhase::Closed;
         self.terminal = true;
         self.tasks.take();
-        let status = match self.wait_for_exit(request_id, deadline) {
+        let status = match self.child.wait_until(deadline) {
             Ok(status) => status,
-            Err(error) => return self.fail(error),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return self.fail(ClientError::Timeout {
+                    request_id,
+                    timeout: self.timeout,
+                });
+            }
+            Err(error) => return self.fail(ClientError::Wait(error)),
         };
-        self.child.take();
         if !status.success() {
             return self.fail(ClientError::ChildExit { status });
         }
-        if let Err(error) = self.finish_worker(request_id) {
+        if let Err(error) = self.finish_worker() {
             return self.fail(error);
         }
         self.cleanup_confirmed = true;
@@ -2206,17 +2139,27 @@ impl SessionClient {
         expected: &'static str,
         predicate: impl FnOnce(SessionState) -> bool,
     ) -> Result<(), ClientError> {
+        self.require_phase(operation, expected, |phase| {
+            predicate(phase.state()).then_some(())
+        })
+    }
+
+    fn require_phase<T>(
+        &mut self,
+        operation: &'static str,
+        expected: &'static str,
+        select: impl FnOnce(ClientPhase) -> Option<T>,
+    ) -> Result<T, ClientError> {
         if self.terminal {
             return Err(ClientError::Terminal);
         }
-        if predicate(self.state) {
-            Ok(())
-        } else {
-            self.fail(ClientError::InvalidState {
+        match select(self.phase) {
+            Some(value) => Ok(value),
+            None => self.fail(ClientError::InvalidState {
                 operation,
                 expected,
-                actual: self.state,
-            })
+                actual: self.state(),
+            }),
         }
     }
 
@@ -2225,15 +2168,15 @@ impl SessionClient {
         operation_name: &'static str,
         operation: RequestOperation,
         required: SessionState,
-        next: SessionState,
+        next: ClientPhase,
     ) -> Result<(), ClientError> {
         self.require_state(operation_name, state_name(required), |state| {
             state == required
         })?;
         let request_id = self.next_id;
         match self.exchange(operation)? {
-            ResponseKind::State { state } if state == next => {
-                self.state = next;
+            ResponseKind::State { state } if state == next.state() => {
+                self.phase = next;
                 Ok(())
             }
             actual => self.fail(ClientError::Protocol {
@@ -2323,174 +2266,15 @@ impl SessionClient {
         }
     }
 
-    fn finish_worker(&mut self, request_id: u64) -> Result<(), ClientError> {
-        match (self.worker.is_some(), self.worker_completion.is_some()) {
-            (false, false) => Ok(()),
-            (true, true) => {
-                let completion = self
-                    .worker_completion
-                    .as_ref()
-                    .expect("worker completion presence checked")
-                    .recv_timeout(WORKER_COMPLETION_TIMEOUT);
-                match completion {
-                    Ok(WorkerCompletion::Completed) => {
-                        self.worker_completion.take();
-                        self.worker
-                            .take()
-                            .expect("worker presence checked")
-                            .join()
-                            .map_err(|_| ClientError::WorkerPanicked)
-                    }
-                    Ok(WorkerCompletion::Panicked) => {
-                        self.worker_completion.take();
-                        let _ = self.worker.take().expect("worker presence checked").join();
-                        Err(ClientError::WorkerPanicked)
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        Err(ClientError::WorkerCompletionTimeout {
-                            timeout: WORKER_COMPLETION_TIMEOUT,
-                        })
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        self.worker_completion.take();
-                        let _ = self.worker.take().expect("worker presence checked").join();
-                        Err(ClientError::WorkerStopped { request_id })
-                    }
-                }
-            }
-            _ => Err(ClientError::WorkerStopped { request_id }),
-        }
-    }
-
-    #[cfg(any(
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "haiku",
-        all(target_os = "linux", not(target_env = "uclibc")),
-    ))]
-    fn wait_for_exit(
-        &mut self,
-        request_id: u64,
-        deadline: Instant,
-    ) -> Result<ExitStatus, ClientError> {
-        let process = i32::try_from(self.process_group).map_err(|_| ClientError::Protocol {
-            request_id,
-            message: "child process identifier exceeds platform range".to_owned(),
-        })?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            let observation = waitid(
-                Id::Pid(Pid::from_raw(process)),
-                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-            )
-            .map_err(|error| ClientError::Wait(io::Error::from_raw_os_error(error as i32)))?;
-            match observation {
-                WaitStatus::StillAlive => {
-                    let observed = Instant::now();
-                    if observed >= deadline {
-                        return Err(ClientError::Timeout {
-                            request_id,
-                            timeout: self.timeout,
-                        });
-                    }
-                    thread::sleep((deadline - observed).min(Duration::from_millis(2)));
-                }
-                WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
-                    let mut diagnostics = Vec::new();
-                    if self.process_group_active
-                        && signal_private_process_group(self.process_group, &mut diagnostics)
-                    {
-                        self.process_group_active = false;
-                    }
-                    if !diagnostics.is_empty() {
-                        return Err(ClientError::Termination {
-                            message: diagnostics.join("; "),
-                        });
-                    }
-                    return self
-                        .child
-                        .as_mut()
-                        .ok_or(ClientError::Terminal)?
-                        .wait()
-                        .map_err(ClientError::Wait);
-                }
-                other => {
-                    return Err(ClientError::Protocol {
-                        request_id,
-                        message: format!("unexpected wait status {other:?}"),
-                    });
-                }
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn wait_for_exit(
-        &mut self,
-        request_id: u64,
-        deadline: Instant,
-    ) -> Result<ExitStatus, ClientError> {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            if let Some(status) = self
-                .child
-                .as_mut()
-                .ok_or(ClientError::Terminal)?
-                .try_wait()
-                .map_err(ClientError::Wait)?
-            {
-                let mut diagnostics = Vec::new();
-                if self.process_group_active
-                    && signal_private_process_group(self.process_group, &mut diagnostics)
-                {
-                    self.process_group_active = false;
-                }
-                if !diagnostics.is_empty() {
-                    return Err(ClientError::Termination {
-                        message: diagnostics.join("; "),
-                    });
-                }
-                return Ok(status);
-            }
-            let observed = Instant::now();
-            if observed >= deadline {
-                return Err(ClientError::Timeout {
-                    request_id,
-                    timeout: self.timeout,
-                });
-            }
-            thread::sleep((deadline - observed).min(Duration::from_millis(2)));
-        }
-    }
-
-    #[cfg(all(
-        unix,
-        not(any(
-            target_os = "android",
-            target_os = "freebsd",
-            target_os = "haiku",
-            all(target_os = "linux", not(target_env = "uclibc")),
-        )),
-    ))]
-    fn wait_for_exit(
-        &mut self,
-        _request_id: u64,
-        _deadline: Instant,
-    ) -> Result<ExitStatus, ClientError> {
-        Err(ClientError::Wait(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "safe non-reaping child-status observation is unavailable",
-        )))
+    fn finish_worker(&mut self) -> Result<(), ClientError> {
+        self.worker
+            .finish(WORKER_COMPLETION_TIMEOUT)
+            .map_err(|error| match error {
+                JoinError::TimedOut => ClientError::WorkerCompletionTimeout {
+                    timeout: WORKER_COMPLETION_TIMEOUT,
+                },
+                JoinError::Panicked => ClientError::WorkerPanicked,
+            })
     }
 
     fn fail<T>(&mut self, primary: ClientError) -> Result<T, ClientError> {
@@ -2504,27 +2288,13 @@ impl SessionClient {
         self.terminal = true;
         self.tasks.take();
         let mut diagnostics = Vec::new();
-        if self.process_group_active
-            && signal_private_process_group(self.process_group, &mut diagnostics)
-        {
-            self.process_group_active = false;
-        }
-        // Retain the leader as an unreaped PID anchor if group signaling was
-        // ambiguous. Reaping it first could allow that numeric group ID to be
-        // reused before a later retry.
-        if !self.process_group_active
-            && let Some(child) = self.child.as_mut()
-            && kill_and_reap(child, &mut diagnostics)
-        {
-            self.child.take();
-        }
-        if let Err(error) = self.finish_worker(self.next_id) {
+        if let Err(error) = self.child.terminate() {
             diagnostics.push(error.to_string());
         }
-        let confirmed = !self.process_group_active
-            && self.child.is_none()
-            && self.worker.is_none()
-            && self.worker_completion.is_none();
+        if let Err(error) = self.finish_worker() {
+            diagnostics.push(error.to_string());
+        }
+        let confirmed = self.child.is_reaped() && self.worker.is_joined();
         if confirmed {
             self.cleanup_confirmed = true;
             self.cleanup_diagnostic = None;
@@ -2705,6 +2475,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use std::thread;
 
     use super::*;
 
@@ -4291,22 +4063,15 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
-    fn worker_only_client(
-        worker: Option<JoinHandle<()>>,
-        completion: Option<Receiver<WorkerCompletion>>,
-    ) -> SessionClient {
+    fn worker_only_client(worker: IoWorker) -> SessionClient {
         SessionClient {
-            child: None,
+            child: ChildGroup::default(),
             tasks: None,
             worker,
-            worker_completion: completion,
-            process_group: 0,
-            process_group_active: false,
             timeout: Duration::from_secs(1),
             next_id: 1,
-            state: SessionState::Ready,
+            phase: ClientPhase::Ready,
             terminal: true,
-            plan: None,
             cleanup_confirmed: false,
             cleanup_diagnostic: None,
         }
@@ -4314,79 +4079,25 @@ mod tests {
 
     #[test]
     fn worker_cleanup_ambiguity_is_sticky_until_a_retry_confirms_join() {
-        let (sender, completion) = mpsc::sync_channel(1);
         let (release_sender, release_receiver) = mpsc::sync_channel(1);
-        let worker = thread::spawn(move || {
-            release_receiver.recv().unwrap();
-            sender.send(WorkerCompletion::Completed).unwrap();
-        });
-        let mut client = worker_only_client(Some(worker), Some(completion));
+        let worker = IoWorker::spawn("blocked-pipe", move || {
+            let _ = release_receiver.recv();
+        })
+        .unwrap();
+        let mut client = worker_only_client(worker);
 
         for _ in 0..2 {
             let error = client.terminate().unwrap_err();
             assert!(matches!(error, ClientError::Termination { .. }));
             assert!(!client.is_cleanup_confirmed());
-            assert!(client.worker.is_some());
-            assert!(client.worker_completion.is_some());
+            assert!(!client.worker.is_joined());
         }
 
         release_sender.send(()).unwrap();
         client.terminate().unwrap();
         assert!(client.is_cleanup_confirmed());
-        assert!(client.worker.is_none());
-        assert!(client.worker_completion.is_none());
+        assert!(client.worker.is_joined());
         client.terminate().unwrap();
-    }
-
-    #[test]
-    fn unconfirmable_worker_ownership_never_becomes_false_success() {
-        let (_sender, completion) = mpsc::sync_channel(1);
-        let mut client = worker_only_client(None, Some(completion));
-        for _ in 0..2 {
-            let error = client.terminate().unwrap_err();
-            assert!(matches!(error, ClientError::Termination { .. }));
-            assert!(!client.is_cleanup_confirmed());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unconfirmable_process_group_never_becomes_false_success() {
-        let mut client = worker_only_client(None, None);
-        client.process_group = u32::MAX;
-        client.process_group_active = true;
-        for _ in 0..2 {
-            let error = client.terminate().unwrap_err();
-            assert!(matches!(error, ClientError::Termination { .. }));
-            assert!(!client.is_cleanup_confirmed());
-            assert!(client.process_group_active);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unconfirmable_process_group_retains_leader_pid_anchor() {
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
-        let child_id = child.id();
-        let mut client = worker_only_client(None, None);
-        client.child = Some(child);
-        client.process_group = u32::MAX;
-        client.process_group_active = true;
-
-        let result = client.terminate();
-        let retained_child_id = client.child.as_ref().map(Child::id);
-        let process_group_active = client.process_group_active;
-
-        // Restore a confirmable state before asserting so a failed assertion
-        // cannot leave the test child running.
-        client.process_group_active = false;
-        let cleanup = client.terminate();
-
-        assert!(matches!(result, Err(ClientError::Termination { .. })));
-        assert_eq!(retained_child_id, Some(child_id));
-        assert!(process_group_active);
-        cleanup.unwrap();
-        assert!(client.is_cleanup_confirmed());
     }
 
     #[cfg(target_os = "linux")]

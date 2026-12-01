@@ -6,6 +6,9 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Passive bladeRF Wi-Fi capture and independent 802.11 frame inspection"
 
+[lints]
+workspace = true
+
 [features]
 decode = ["dep:crafter", "dep:rustfft", "dep:rustix", "dep:sha2", "dep:tempfile"]
 default = ["decode"]
@@ -13,7 +16,6 @@ default = ["decode"]
 [dependencies]
 anyhow = "1"
 bladerf-remote-id = { path = "../../crates/bladerf-remote-id" }
-chrono = { default-features = false, features = ["clock", "std"], version = "0.4" }
 clap = { features = ["derive"], version = "4.5" }
 ctrlc = { features = ["termination"], version = "3.4" }
 rustfft = { version = "6", optional = true }
@@ -22,6 +24,7 @@ serde = { features = ["derive"], version = "1" }
 serde_json = "1"
 sha2 = { version = "0.10", optional = true }
 tempfile = { version = "3", optional = true }
+time = { features = ["parsing"], workspace = true }
 
 [dependencies.crafter]
 default-features = false

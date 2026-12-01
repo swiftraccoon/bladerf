@@ -24,10 +24,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use time::{UtcDateTime, macros::format_description};
 
 #[derive(Debug, Parser)]
 #[command(about = "Passive Wi-Fi monitoring with independent 802.11 FCS checks")]
@@ -376,9 +376,13 @@ fn workspace(explicit: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn output(root: &Path, chosen: Option<&Path>, category: &str) -> Result<PathBuf> {
-    let path = root.join(chosen.map(Path::to_path_buf).unwrap_or_else(|| {
-        Path::new(category).join(Utc::now().format("%Y%m%dT%H%M%S%.6fZ").to_string())
-    }));
+    let path = root.join(match chosen {
+        Some(path) => path.to_owned(),
+        None => Path::new(category).join(UtcDateTime::now().format(format_description!(
+            version = 2,
+            "[year][month][day]T[hour][minute][second].[subsecond digits:6]Z"
+        ))?),
+    });
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -666,10 +670,13 @@ fn acquisition(iq: &Path, args: &Capture, hz: u64) -> Result<(u64, u128)> {
             && fs::metadata(iq)?.len() == settings.num_samples * 4,
         "acquisition sample count or IQ byte length differs from request"
     );
-    let origin = chrono::DateTime::parse_from_rfc3339(&settings.started_utc)?
-        .timestamp_nanos_opt()
-        .and_then(|n| u128::try_from(n).ok())
-        .context("acquisition host start time is out of range")?;
+    let timestamp = time::OffsetDateTime::parse(
+        &settings.started_utc,
+        &time::format_description::well_known::Rfc3339,
+    )?;
+    let seconds = u32::try_from(timestamp.unix_timestamp())
+        .context("acquisition host start time exceeds classic PCAP's unsigned seconds range")?;
+    let origin = u128::from(seconds) * 1_000_000_000 + u128::from(timestamp.nanosecond());
     Ok((settings.num_samples, origin))
 }
 
@@ -1133,10 +1140,13 @@ mod tests {
             "complex_scale":2048,"frequency_hz":2412000000u64,"sample_rate_hz":20000000,
             "bandwidth_hz":20000000,"gain_db":40,"gain_mode":"manual",
             "bias_tee_enabled":false,"channel":"RX1","num_samples":4,
-            "started_utc":"2024-01-01T00:00:00Z"});
+            "started_utc":"2024-01-01T01:00:00.123456789+01:00"});
         let sidecar = iq.with_extension("sc16q11.json");
         fs::write(&sidecar, serde_json::to_vec(&baseline).unwrap()).unwrap();
-        assert_eq!(acquisition(&iq, &args, 2_412_000_000).unwrap().0, 4);
+        assert_eq!(
+            acquisition(&iq, &args, 2_412_000_000).unwrap(),
+            (4, 1_704_067_200_123_456_789)
+        );
         for (key, value) in [
             ("dtype", json!(">i2")),
             ("sample_rate_hz", json!(10000000)),
@@ -1144,6 +1154,8 @@ mod tests {
             ("channel", json!("RX2")),
             ("gain_db", json!(50)),
             ("num_samples", json!(5)),
+            ("started_utc", json!("1969-12-31T23:59:59.9Z")),
+            ("started_utc", json!("2106-02-07T06:28:16Z")),
         ] {
             let mut wrong = baseline.clone();
             wrong[key] = value;

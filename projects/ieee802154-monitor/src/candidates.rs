@@ -30,7 +30,7 @@ mod addressing;
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -38,20 +38,18 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::archive::{
+    ArchiveReader, CHANNEL_SAMPLE_RATE_HZ, FILE_HEADER_LEN, FcsStatus, IO_BUFFER_BYTES,
+    Limits as ArchiveLimits, MAX_INPUT_BYTES, MAX_PSDU_BYTES, MAX_RECORDS, RECOVERED_CHIP_RATE_HZ,
+};
+#[cfg(test)]
+use crate::archive::{
+    FILE_MAGIC, RECORD_HEADER_LEN, RECORD_MAGIC, VERSION, classify_fcs, dot15d4_fcs, u16_le,
+    u32_le, u64_le,
+};
 use crate::source_index;
 
-const FILE_MAGIC: &[u8; 8] = b"I154RAW\0";
-const RECORD_MAGIC: &[u8; 4] = b"PSDU";
-const VERSION: u16 = 1;
-const FILE_HEADER_LEN: usize = 24;
-const RECORD_HEADER_LEN: usize = 20;
-pub(crate) const CHANNEL_SAMPLE_RATE_HZ: u32 = 4_000_000;
-pub(crate) const RECOVERED_CHIP_RATE_HZ: u32 = 2_000_000;
-const MAX_PSDU_BYTES: usize = 127;
-const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-const MAX_RECORDS: u64 = 10_000_000;
-const IO_BUFFER_BYTES: usize = 64 * 1024;
 const PCAP_SNAPLEN: u32 = MAX_PSDU_BYTES as u32;
 const PCAP_DLT_IEEE802154_WITH_FCS: u32 = 195;
 
@@ -96,19 +94,6 @@ pub(crate) struct Request {
     pub(crate) source_index: Option<source_index::Request>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ArchiveHeader {
-    channel: u8,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum FcsStatus {
-    LengthInvalid,
-    Valid,
-    Invalid,
-}
-
 #[derive(Debug, Serialize)]
 struct MacObservation {
     status: &'static str,
@@ -143,6 +128,12 @@ struct PacketRecord {
     relative_decoder_end_seconds: u32,
     relative_decoder_end_subsecond_nanoseconds: u32,
     psdu_length: usize,
+    /// Complete on-air bytes including FCS, emitted only for validated candidates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validated_psdu_hex: Option<String>,
+    /// An ordinary unsecured data frame without header IEs has a known MSDU start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_payload_offset: Option<usize>,
     fcs_status: FcsStatus,
     received_fcs: Option<u16>,
     computed_fcs: Option<u16>,
@@ -325,90 +316,6 @@ impl StagedWriter {
             sha256: format!("{:x}", self.digest.finalize()),
         })
     }
-}
-
-pub(crate) fn u16_le(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().expect("fixed header"))
-}
-
-pub(crate) fn u32_le(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("fixed header"))
-}
-
-pub(crate) fn u64_le(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("fixed header"))
-}
-
-fn read_exact_hashed(
-    reader: &mut impl Read,
-    bytes: &mut [u8],
-    digest: &mut Sha256,
-    context: &'static str,
-) -> Result<()> {
-    reader.read_exact(bytes).context(context)?;
-    digest.update(bytes);
-    Ok(())
-}
-
-fn parse_file_header(bytes: &[u8; FILE_HEADER_LEN]) -> Result<ArchiveHeader> {
-    ensure!(&bytes[..8] == FILE_MAGIC, "invalid candidate archive magic");
-    ensure!(
-        u16_le(bytes, 8) == VERSION,
-        "unsupported candidate archive version"
-    );
-    ensure!(
-        usize::from(u16_le(bytes, 10)) == FILE_HEADER_LEN,
-        "unsupported candidate archive header length"
-    );
-    let channel = bytes[12];
-    ensure!(
-        (11..=26).contains(&channel),
-        "candidate archive channel must be 11..=26"
-    );
-    ensure!(bytes[13] == 0, "unknown candidate archive flags");
-    ensure!(
-        u16_le(bytes, 14) == 0,
-        "candidate archive reserved field is nonzero"
-    );
-    ensure!(
-        u32_le(bytes, 16) == CHANNEL_SAMPLE_RATE_HZ,
-        "candidate archive channel sample rate must be {CHANNEL_SAMPLE_RATE_HZ} Hz"
-    );
-    ensure!(
-        u32_le(bytes, 20) == RECOVERED_CHIP_RATE_HZ,
-        "candidate archive recovered chip rate must be {RECOVERED_CHIP_RATE_HZ} chips/s"
-    );
-    Ok(ArchiveHeader { channel })
-}
-
-fn dot15d4_fcs(bytes: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for byte in bytes {
-        crc ^= u16::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0x8408
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
-fn classify_fcs(psdu: &[u8]) -> (FcsStatus, Option<u16>, Option<u16>) {
-    if psdu.len() < 2 {
-        return (FcsStatus::LengthInvalid, None, None);
-    }
-    let payload_end = psdu.len() - 2;
-    let received = u16::from_le_bytes([psdu[payload_end], psdu[payload_end + 1]]);
-    let computed = dot15d4_fcs(&psdu[..payload_end]);
-    let status = if received == computed {
-        FcsStatus::Valid
-    } else {
-        FcsStatus::Invalid
-    };
-    (status, Some(received), Some(computed))
 }
 
 fn address_mode(bits: u16) -> &'static str {
@@ -623,29 +530,14 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
         "candidate record limit must be 1..={MAX_RECORDS}"
     );
 
-    let file = File::open(&request.input)
-        .with_context(|| format!("open candidate archive {}", request.input.display()))?;
-    let before = file.metadata()?;
-    ensure!(before.is_file(), "candidate archive must be a regular file");
-    ensure!(
-        (FILE_HEADER_LEN as u64..=request.limits.max_input_bytes).contains(&before.len()),
-        "candidate archive byte length is outside the configured limit"
-    );
-    let before_modified = before
-        .modified()
-        .context("read candidate archive modification time")?;
-    let source_bytes = before.len();
-    let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, file);
-    let mut source_digest = Sha256::new();
-    let mut file_header = [0u8; FILE_HEADER_LEN];
-    read_exact_hashed(
-        &mut reader,
-        &mut file_header,
-        &mut source_digest,
-        "read candidate archive header",
+    let mut reader = ArchiveReader::open(
+        &request.input,
+        ArchiveLimits {
+            max_input_bytes: request.limits.max_input_bytes,
+            max_records: request.limits.max_records,
+        },
     )?;
-    let archive = parse_file_header(&file_header)?;
-    let mut consumed = FILE_HEADER_LEN as u64;
+    let archive = reader.header;
     let mut source_index = request
         .source_index
         .map(|index| source_index::Reader::open(index, request.limits.max_records))
@@ -658,72 +550,14 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
     pcap.write_budgeted(&pcap_global_header(), &mut budget)?;
     let mut counters = Counters::new();
     let mut outside = OutsideCounts::default();
-    let mut records_read = 0;
-    let mut last_chip_count = 0;
-    let mut psdu = [0u8; MAX_PSDU_BYTES];
-
-    while consumed < source_bytes {
-        ensure!(
-            source_bytes - consumed >= RECORD_HEADER_LEN as u64,
-            "truncated candidate record header"
-        );
-        ensure!(
-            records_read < request.limits.max_records,
-            "candidate record limit exceeded"
-        );
-        let mut record_header = [0u8; RECORD_HEADER_LEN];
-        read_exact_hashed(
-            &mut reader,
-            &mut record_header,
-            &mut source_digest,
-            "read candidate record header",
-        )?;
-        consumed += RECORD_HEADER_LEN as u64;
-        ensure!(
-            &record_header[..4] == RECORD_MAGIC,
-            "invalid candidate record magic"
-        );
-        let record_length = u64::from(u32_le(&record_header, 4));
-        let chip_count = u64_le(&record_header, 8);
-        ensure!(
-            chip_count > 0,
-            "candidate recovered chip count must be positive"
-        );
-        ensure!(
-            chip_count > last_chip_count,
-            "candidate recovered chip counts must be strictly increasing"
-        );
-        let psdu_length = usize::from(u16_le(&record_header, 16));
-        ensure!(
-            (1..=MAX_PSDU_BYTES).contains(&psdu_length),
-            "candidate PSDU length must be 1..={MAX_PSDU_BYTES}"
-        );
-        ensure!(
-            u16_le(&record_header, 18) == 0,
-            "unknown candidate record flags"
-        );
-        ensure!(
-            record_length == (RECORD_HEADER_LEN + psdu_length) as u64,
-            "candidate record length does not match PSDU length"
-        );
-        ensure!(
-            u64::try_from(psdu_length)? <= source_bytes - consumed,
-            "truncated candidate PSDU"
-        );
-        read_exact_hashed(
-            &mut reader,
-            &mut psdu[..psdu_length],
-            &mut source_digest,
-            "read candidate PSDU",
-        )?;
-        consumed += u64::try_from(psdu_length)?;
-
-        let candidate_index = records_read;
-        records_read += 1;
-        last_chip_count = chip_count;
-        let candidate = &psdu[..psdu_length];
+    while let Some(record) = reader.next_candidate()? {
+        let chip_count = record.chip_count;
+        let candidate = record.psdu();
+        let psdu_length = candidate.len();
         let (relative_seconds, relative_nanoseconds) = pcap_timestamp(chip_count)?;
-        let (status, received_fcs, computed_fcs) = classify_fcs(candidate);
+        let status = record.status;
+        let received_fcs = record.received_fcs;
+        let computed_fcs = record.computed_fcs;
         let required_through_channel_sample = if let Some(index) = &mut source_index {
             let required_through = index.next(chip_count)?;
             if !index.owns(required_through) {
@@ -764,12 +598,25 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
             }
         }
         let packet = PacketRecord {
-            candidate_index,
+            candidate_index: record.index,
             recovered_chip_count_at_end: chip_count,
             required_through_channel_sample,
             relative_decoder_end_seconds: relative_seconds,
             relative_decoder_end_subsecond_nanoseconds: relative_nanoseconds,
             psdu_length,
+            validated_psdu_hex: (status == FcsStatus::Valid)
+                .then(|| data_encoding::HEXLOWER.encode(candidate)),
+            data_payload_offset: match mac.addressing {
+                Some(addressing::Observation::Observed { addressing_end, .. })
+                    if mac.frame_type_code == Some(1)
+                        && mac.status == "observed"
+                        && mac.security_enabled == Some(false)
+                        && mac.information_elements_present != Some(true) =>
+                {
+                    Some(addressing_end)
+                }
+                _ => None,
+            },
             fcs_status: status,
             received_fcs,
             computed_fcs,
@@ -780,23 +627,7 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
         packets.write_budgeted(&line, &mut budget)?;
     }
 
-    ensure!(
-        consumed == source_bytes,
-        "candidate archive length changed while reading"
-    );
-    let mut trailing = [0u8; 1];
-    ensure!(
-        reader.read(&mut trailing)? == 0,
-        "candidate archive grew while reading"
-    );
-    let after = reader.get_ref().metadata()?;
-    let after_modified = after
-        .modified()
-        .context("read candidate archive modification time after inspection")?;
-    ensure!(
-        after.len() == before.len() && before_modified == after_modified,
-        "candidate archive changed while reading"
-    );
+    let source = reader.finish()?;
     let source_index = source_index
         .map(|reader| {
             reader
@@ -813,8 +644,8 @@ pub(crate) fn run(request: Request) -> Result<Summary> {
         operation: "inspect_ieee802154_candidates",
         source_format: "ieee802154_raw_candidates_v1",
         source_file: request.input,
-        source_bytes,
-        source_sha256: format!("{:x}", source_digest.finalize()),
+        source_bytes: source.bytes,
+        source_sha256: source.sha256,
         interpretation: if source_index.is_some() {
             "Candidate records are demodulator outputs. packets.jsonl includes only candidates whose required CF32 sample is in the requested half-open interval. Every archive record is independently FCS-classified, with excluded counts in source_index. Only FCS-valid candidates in the interval are copied to validated.pcap. The CF32 positions include clock recovery lookahead."
         } else {
@@ -926,6 +757,29 @@ mod tests {
                 owned_samples: 5..8,
             }),
         }
+    }
+
+    #[test]
+    fn inspection_rejects_a_symbolic_archive_before_creating_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source");
+        fs::write(&path, archive_header(11)).unwrap();
+        let input = directory.path().join("link");
+        std::os::unix::fs::symlink(&path, &input).unwrap();
+        let output = directory.path().join("inspection");
+        let result = run(Request {
+            input,
+            output: output.clone(),
+            limits: Limits::from_cli(1, 1, 1).unwrap(),
+            source_index: None,
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("direct regular file")
+        );
+        assert!(!output.exists());
     }
 
     fn ack() -> Vec<u8> {
@@ -1257,6 +1111,14 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        assert_eq!(
+            packets[0]["validated_psdu_hex"],
+            data_encoding::HEXLOWER.encode(&valid)
+        );
+        assert_eq!(packets[0]["data_payload_offset"], body.len());
+        assert!(packets[1].get("validated_psdu_hex").is_none());
+        assert!(packets[1].get("data_payload_offset").is_none());
+        assert!(packets[2].get("data_payload_offset").is_none());
         assert_eq!(
             packets[0]["mac"]["addressing"],
             serde_json::json!({

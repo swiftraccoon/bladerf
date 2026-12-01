@@ -1,0 +1,9 @@
+<!doctype html><html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ protocol }} record · RF Observatory</title><link rel="stylesheet" href="/assets/console.css"></head>
+<body><header class="masthead"><div class="wrap masthead-inner"><a class="brand" href="/">RF Observatory</a></div></header>
+<main class="wrap record-page"><a href="{{ inspector_url }}">← Packet inspector</a>
+<h1>{{ protocol }} record</h1><p>Report {{ report }}{% if let Some(f) = frequency %} · {{ f }}{% endif %}</p>
+{% if let Some(center) = capture_center %}<p>RX center {{ center }}{% if let Some(sample) = start_sample %} · Segment starts at sample {{ sample }}{% endif %}</p>{% endif %}
+{% if let Some(tx) = transmitter %}<p>Transmitter / source <code>{{ tx }}</code></p>{% endif %}
+<p class="frame-message">{{ message }}</p><h2>Decoder fields</h2><pre>{{ detail }}</pre></main></body></html>

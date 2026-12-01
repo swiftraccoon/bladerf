@@ -32,9 +32,6 @@ pub(super) const MAX_TOTAL_CHANNELIZED_SAMPLES: u64 = 2_000_000_000;
 pub(crate) struct Args {
     /// Directory containing a completed sweep or series receipt and its saved IQ.
     capture_directory: PathBuf,
-    /// Read the capture as a repeated sweep series.
-    #[arg(long)]
-    series: bool,
     /// First candidate carrier in hertz, aligned to 100 kHz.
     #[arg(long)]
     lower_hz: u64,
@@ -44,6 +41,15 @@ pub(crate) struct Args {
     /// Verify public LTE broadcast information for each synchronized cell.
     #[arg(long)]
     lte_pbch: bool,
+    /// Decode SIB1 for PBCH-confirmed LTE cells.
+    #[arg(long)]
+    lte_sib1: bool,
+    /// Blind-search count-only paging/RAR metadata (implies --lte-sib1).
+    #[arg(long)]
+    lte_paging: bool,
+    /// Decode SIB1-scheduled later system information (implies --lte-sib1).
+    #[arg(long)]
+    lte_system_information: bool,
     /// Maximum original-rate samples to replay from each eligible dwell.
     #[arg(long, default_value_t = DEFAULT_ANALYSIS_SAMPLES, value_parser = clap::value_parser!(u64).range(1..=MAX_PREFIX_SAMPLES))]
     max_samples_per_dwell: u64,
@@ -77,6 +83,14 @@ pub(super) struct Report<'a> {
     pub(super) cell_reports: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pbch_cell_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) sib1_cell_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) paging_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rar_reports: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) system_information_reports: Option<usize>,
     uncovered_ranges: Vec<FrequencyRange>,
     short_only_ranges: Vec<FrequencyRange>,
     dwells: Vec<Attempt<'a>>,
@@ -134,6 +148,9 @@ impl<'a> Attempt<'a> {
         dwell: &Dwell<'a>,
         input: &mut dyn Read,
         decode_pbch: bool,
+        decode_sib1: bool,
+        decode_paging: bool,
+        decode_system_information: bool,
         stop: &AtomicBool,
     ) -> Result<Self> {
         check_stop(stop)?;
@@ -142,7 +159,15 @@ impl<'a> Attempt<'a> {
             Outcome::ShortDwell
         } else {
             let grid = raster::Grid::new(tune.observed_center_hz, dwell.lower_hz, dwell.upper_hz)?;
-            let mut analyzed = grid.replay(input, dwell.selected_samples, decode_pbch, stop)?;
+            let mut analyzed = grid.replay(
+                input,
+                dwell.selected_samples,
+                decode_pbch,
+                decode_sib1,
+                decode_paging,
+                decode_system_information,
+                stop,
+            )?;
             let pss_candidates = analyzed
                 .channels
                 .iter()
@@ -187,21 +212,32 @@ impl<'a> Attempt<'a> {
 /// # Errors
 /// Returns an error for invalid or changed sources, inadmissible geometry or
 /// budgets, invalid IQ, interruption, or publication failure.
-pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn identify(
+    root: &Path,
+    kind: crate::identify::SweepKind,
+    args: Args,
+    stop: &AtomicBool,
+) -> Result<()> {
     check_stop(stop)?;
     // Reject malformed raster arguments before opening the capture.
     raster::validate_endpoints(args.lower_hz, args.upper_hz)?;
     let directory = root.join(args.capture_directory);
-    let capture = CompletedCapture::open(&directory, args.series)?;
+    let capture = CompletedCapture::open(&directory, kind.is_series())?;
     let report = prepare(
         &capture,
-        args.lower_hz,
-        args.upper_hz,
+        crate::signal_profile::LteRange {
+            lower_hz: args.lower_hz,
+            upper_hz: args.upper_hz,
+            full_bandwidth: false,
+        },
         args.max_samples_per_dwell,
         args.max_total_channelized_samples,
         stop,
     )?
     .with_pbch(args.lte_pbch)
+    .with_sib1(args.lte_sib1)
+    .with_paging(args.lte_paging)
+    .with_system_information(args.lte_system_information)
     .replay(stop)?;
     let output = root.join(args.output);
     publish_json_file(&output, &report, || {
@@ -227,8 +263,7 @@ pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()>
 /// or interruption.
 pub(super) fn prepare<'a>(
     capture: &'a CompletedCapture,
-    lower_hz: u64,
-    upper_hz: u64,
+    range: crate::signal_profile::LteRange,
     max_samples_per_dwell: u64,
     max_total_channelized_samples: u64,
     stop: &AtomicBool,
@@ -236,18 +271,20 @@ pub(super) fn prepare<'a>(
     check_stop(stop)?;
     let routing = plan::Plan::build(
         &capture.passes(),
-        lower_hz,
-        upper_hz,
+        range,
         max_samples_per_dwell,
         max_total_channelized_samples,
     )?;
     Ok(Plan {
         capture,
-        lower_hz,
-        upper_hz,
+        lower_hz: range.lower_hz,
+        upper_hz: range.upper_hz,
         max_samples_per_dwell,
         max_total_channelized_samples,
         decode_pbch: false,
+        decode_sib1: false,
+        decode_paging: false,
+        decode_system_information: false,
         routing,
         attempts: Vec::new(),
     })
@@ -261,6 +298,9 @@ pub(super) struct Plan<'a> {
     max_samples_per_dwell: u64,
     max_total_channelized_samples: u64,
     decode_pbch: bool,
+    decode_sib1: bool,
+    decode_paging: bool,
+    decode_system_information: bool,
     routing: plan::Plan<'a>,
     attempts: Vec<Attempt<'a>>,
 }
@@ -269,6 +309,30 @@ impl<'a> Plan<'a> {
     /// Enable or disable PBCH checks within the same admitted prefixes.
     pub(super) fn with_pbch(mut self, decode_pbch: bool) -> Self {
         self.decode_pbch = decode_pbch;
+        self
+    }
+
+    /// Enable or disable SIB1 checks within the same admitted prefixes.
+    pub(super) fn with_sib1(mut self, decode_sib1: bool) -> Self {
+        self.decode_sib1 = decode_sib1;
+        self
+    }
+
+    pub(super) fn with_paging(mut self, decode_paging: bool) -> Self {
+        self.decode_paging = decode_paging;
+        if decode_paging {
+            self.decode_pbch = true;
+            self.decode_sib1 = true;
+        }
+        self
+    }
+
+    pub(super) fn with_system_information(mut self, decode_system_information: bool) -> Self {
+        self.decode_system_information = decode_system_information;
+        if decode_system_information {
+            self.decode_pbch = true;
+            self.decode_sib1 = true;
+        }
         self
     }
 
@@ -319,10 +383,32 @@ impl<'a> Plan<'a> {
             })
             .flatten()
             .flat_map(|carrier| &carrier.evidence.cells);
-        let cell_reports = cells.clone().count();
-        let pbch_cell_reports = self
-            .decode_pbch
-            .then(|| cells.filter(|cell| cell.pbch_confirmed()).count());
+        let cells_vec: Vec<_> = cells.collect();
+        let cell_reports = cells_vec.len();
+        let pbch_cell_reports = (self.decode_pbch || self.decode_sib1).then(|| {
+            cells_vec
+                .iter()
+                .filter(|cell| cell.pbch_confirmed())
+                .count()
+        });
+        let sib1_cell_reports = self.decode_sib1.then(|| {
+            cells_vec
+                .iter()
+                .filter(|cell| cell.sib1_confirmed())
+                .count()
+        });
+        let paging_reports = self
+            .decode_paging
+            .then(|| cells_vec.iter().map(|cell| cell.paging_count()).sum());
+        let rar_reports = self
+            .decode_paging
+            .then(|| cells_vec.iter().map(|cell| cell.rar_count()).sum());
+        let system_information_reports = self.decode_system_information.then(|| {
+            cells_vec
+                .iter()
+                .map(|cell| cell.system_information_count())
+                .sum()
+        });
         Report {
             schema_version: 1,
             operation: "identify_lte_in_saved_sweeps",
@@ -342,6 +428,10 @@ impl<'a> Plan<'a> {
             carrier_attempts: self.routing.carrier_attempts,
             cell_reports,
             pbch_cell_reports,
+            sib1_cell_reports,
+            paging_reports,
+            rar_reports,
+            system_information_reports,
             uncovered_ranges: self.routing.uncovered_ranges,
             short_only_ranges: self.routing.short_only_ranges,
             dwells: self.attempts,
@@ -360,7 +450,16 @@ impl<'a> Task<'a> for Plan<'a> {
             .dwells
             .get(self.attempts.len())
             .context("LTE replay has no pending dwell")?;
-        let attempt = Attempt::run(dwell, input, self.decode_pbch, stop).with_context(|| {
+        let attempt = Attempt::run(
+            dwell,
+            input,
+            self.decode_pbch,
+            self.decode_sib1,
+            self.decode_paging,
+            self.decode_system_information,
+            stop,
+        )
+        .with_context(|| {
             format!(
                 "replay LTE for pass {}/{}",
                 dwell.pass_index, dwell.tune.directory

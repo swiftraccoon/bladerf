@@ -116,10 +116,11 @@ fn archive_sweep(root: &Path, observed_hz: u64, iq: &[u8]) -> (String, String) {
     (sweep, sidecar)
 }
 
-fn sweep_command(root: &Path, action: &str, output: &str, options: &[&str]) -> Output {
+fn sweep_command(root: &Path, action: &[&str], output: &str, options: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(root)
-        .args([action, ".", "--output", output])
+        .args(action)
+        .args([".", "--output", output])
         .args(options)
         .output()
         .unwrap()
@@ -148,7 +149,7 @@ fn replays_the_same_morse_phrase_in_both_rf_modes() {
 
         let result = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
             .current_dir(directory.path())
-            .arg("identify-morse")
+            .args(["identify", "iq", "morse"])
             .arg(&input)
             .args([
                 "--center-hz",
@@ -226,7 +227,7 @@ fn sweep_reuses_an_envelope_and_preserves_scalar_morse_evidence() {
     };
     let flags = options("--profile");
     let report_path = "sweep-morse.json";
-    let result = sweep_command(root, "identify-morse-sweep", report_path, &flags);
+    let result = sweep_command(root, &["identify", "sweep", "morse"], report_path, &flags);
     let report = read_report(root, report_path, result);
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["operation"], "identify_morse_in_saved_sweeps");
@@ -291,7 +292,9 @@ fn sweep_reuses_an_envelope_and_preserves_scalar_morse_evidence() {
         let scalar = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
             .current_dir(root)
             .args([
-                "identify-morse",
+                "identify",
+                "iq",
+                "morse",
                 input,
                 "--center-hz",
                 &observed.to_string(),
@@ -325,7 +328,12 @@ fn sweep_reuses_an_envelope_and_preserves_scalar_morse_evidence() {
     }
 
     let combined_flags = options("--morse-profile");
-    let result = sweep_command(root, "replay-sweep", "combined.json", &combined_flags);
+    let result = sweep_command(
+        root,
+        &["identify", "sweep", "combined"],
+        "combined.json",
+        &combined_flags,
+    );
     let combined = read_report(root, "combined.json", result);
     assert_eq!(combined["operation"], "replay_saved_sweep");
     assert_eq!(combined["morse"], report);
@@ -343,7 +351,12 @@ fn sweep_reuses_an_envelope_and_preserves_scalar_morse_evidence() {
     let budget = (2 * prefix - 1).to_string();
     let mut too_small = flags;
     too_small.extend(["--max-total-profile-samples", &budget]);
-    let refused = sweep_command(root, "identify-morse-sweep", "over-budget.json", &too_small);
+    let refused = sweep_command(
+        root,
+        &["identify", "sweep", "morse"],
+        "over-budget.json",
+        &too_small,
+    );
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success());
     assert!(stderr.contains("--max-total-profile-samples"), "{stderr}");
@@ -357,7 +370,7 @@ fn sweep_reuses_an_envelope_and_preserves_scalar_morse_evidence() {
         "--max-samples-per-dwell",
         &short_limit,
     ];
-    let result = sweep_command(root, "identify-morse-sweep", "short.json", &limits);
+    let result = sweep_command(root, &["identify", "sweep", "morse"], "short.json", &limits);
     let short = read_report(root, "short.json", result);
     assert_eq!(short["short_dwells"], 1);
     assert_eq!(short["profile_samples"], 0);
@@ -367,7 +380,7 @@ fn sweep_reuses_an_envelope_and_preserves_scalar_morse_evidence() {
     assert!(short["dwells"][0].get("replay").is_none());
 
     let old = fs::read(root.join(report_path)).unwrap();
-    let collision = sweep_command(root, "identify-morse-sweep", report_path, &limits);
+    let collision = sweep_command(root, &["identify", "sweep", "morse"], report_path, &limits);
     let stderr = String::from_utf8_lossy(&collision.stderr);
     assert!(!collision.status.success());
     assert!(stderr.contains("without replacing output"), "{stderr}");
@@ -375,7 +388,12 @@ fn sweep_reuses_an_envelope_and_preserves_scalar_morse_evidence() {
 
     let minimum = MINIMUM.to_string();
     limits[3] = &minimum;
-    let invalid = sweep_command(root, "identify-morse-sweep", "invalid.json", &limits);
+    let invalid = sweep_command(
+        root,
+        &["identify", "sweep", "morse"],
+        "invalid.json",
+        &limits,
+    );
     let stderr = String::from_utf8_lossy(&invalid.stderr);
     assert!(!invalid.status.success());
     assert!(stderr.contains("outside SC16 Q11"), "{stderr}");

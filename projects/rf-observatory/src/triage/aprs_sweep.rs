@@ -25,9 +25,6 @@ pub(super) const MAX_TOTAL_SAMPLES: u64 = 2_000_000_000;
 pub(crate) struct Args {
     /// Directory containing a completed sweep or series receipt and its saved IQ.
     capture_directory: PathBuf,
-    /// Read the capture as a repeated sweep series.
-    #[arg(long)]
-    series: bool,
     /// Known APRS channel in hertz. Repeat for additional channels.
     #[arg(long, required = true, value_parser = clap::value_parser!(u64).range(1..))]
     channel_hz: Vec<u64>,
@@ -338,10 +335,15 @@ fn prepare_frequencies<'a>(
 /// # Errors
 /// Returns an error for inconsistent sources, a plan exceeding its sample
 /// budget, invalid IQ, interruption, or failure to publish a fresh report.
-pub(crate) fn identify(root: &Path, args: Args, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn identify(
+    root: &Path,
+    kind: crate::identify::SweepKind,
+    args: Args,
+    stop: &AtomicBool,
+) -> Result<()> {
     check_stop(stop)?;
     let frequencies = requested_frequencies(&args.channel_hz)?;
-    let capture = CompletedCapture::open(&root.join(args.capture_directory), args.series)?;
+    let capture = CompletedCapture::open(&root.join(args.capture_directory), kind.is_series())?;
     let report = prepare_frequencies(
         &capture,
         frequencies,

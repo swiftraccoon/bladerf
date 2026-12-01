@@ -1176,7 +1176,7 @@ pub(crate) fn run(root: &Path, args: &ClassifyBursts, interrupted: &AtomicBool) 
     let output = root.join(crate::output_path(
         args.output.as_deref(),
         "artifacts/bluetooth-burst-families",
-    ));
+    )?);
     crate::new_directory(&output)?;
     publish_classification(&output, &encoded, feature_breakdown.as_deref(), interrupted)?;
     let mut stdout = std::io::stdout().lock();

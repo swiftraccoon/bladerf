@@ -1,0 +1,31 @@
+[package]
+name = "rf-dashboard"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Live browser console for passive bladeRF monitors"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+askama = { default-features = false, features = ["derive", "std"], version = "0.16" }
+axum = { default-features = false, features = ["form", "http1", "query", "tokio"], version = "0.8" }
+bladerf-sweep = { path = "../../crates/bladerf-sweep" }
+bladerf-worker-process = { path = "../../crates/bladerf-worker-process" }
+clap = { features = ["derive"], version = "4.5" }
+flate2 = "1"
+getrandom = { features = ["std"], version = "0.4" }
+httpdate = "1"
+nix = { default-features = false, features = ["fs"], version = "0.31" }
+serde = { features = ["derive"], version = "1" }
+serde_json = { features = ["raw_value"], version = "1" }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"], version = "1" }
+tokio-util = { default-features = false, features = ["io"], version = "0.7" }
+
+[dev-dependencies]
+tower = { features = ["util"], version = "0.5" }

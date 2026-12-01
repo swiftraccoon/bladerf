@@ -149,7 +149,9 @@ fn identify(root: &Path, signal: Signal, maximum: usize, output: &str) -> Value 
     success(&run(
         root,
         &[
-            "identify-nr",
+            "identify",
+            "iq",
+            "nr",
             "downlink.sc16q11",
             "--center-hz",
             &CENTER_HZ.to_string(),
@@ -275,7 +277,9 @@ fn sweep_replay_plans_guarded_profiles_before_reading_iq() {
     success(&run(
         root,
         &[
-            "identify-nr-sweep",
+            "identify",
+            "sweep",
+            "nr",
             "sweep",
             "--profile",
             &narrow,
@@ -304,7 +308,9 @@ fn sweep_replay_plans_guarded_profiles_before_reading_iq() {
     }
     let budget = SAMPLES * (24 + 48) / 125;
     let combined_args = [
-        "replay-sweep",
+        "identify",
+        "sweep",
+        "combined",
         "sweep",
         "--nr-profile",
         &narrow,
@@ -332,13 +338,23 @@ fn sweep_replay_plans_guarded_profiles_before_reading_iq() {
     );
     assert_eq!(
         pbch_replay["channels"][0]["pbch"],
-        json!({"status": "checked", "examined_observations": 3, "omitted_observations": 0, "frames": []})
+        json!({"status": "checked", "examined_observations": 3, "omitted_observations": 0, "ssb_measurements": [], "frames": []})
     );
     assert_eq!(
         pbch_replay["channels"][1]["pbch"],
         json!({"status": "outside_guarded_sideband"})
     );
-    let missing_selection = run(root, &["replay-sweep", "sweep", "--nr-pbch", "--plan-only"]);
+    let missing_selection = run(
+        root,
+        &[
+            "identify",
+            "sweep",
+            "combined",
+            "sweep",
+            "--nr-pbch",
+            "--plan-only",
+        ],
+    );
     assert!(!missing_selection.status.success());
     assert!(
         String::from_utf8_lossy(&missing_selection.stderr)
@@ -389,7 +405,9 @@ fn raster_replay_accounts_for_guarded_visits_and_preflights_iq() {
     let mut iq = fixture(&signals);
     let sweep_sha256 = archive(root, &iq);
     let mut arguments = vec![
-        "identify-nr-sweep",
+        "identify",
+        "sweep",
+        "nr",
         "sweep",
         "--nr-raster",
         "--nr-raster-hz",
@@ -464,7 +482,7 @@ fn raster_replay_accounts_for_guarded_visits_and_preflights_iq() {
     assert_eq!(work["short_attempts"], 16);
     assert_eq!(work["budget_samples"], budget);
 
-    arguments[0] = "replay-sweep";
+    arguments[2] = "combined";
     let mut combined = arguments.clone();
     combined.extend(["--output", "combined-raster.json"]);
     success(&run(root, &combined));
@@ -472,7 +490,7 @@ fn raster_replay_accounts_for_guarded_visits_and_preflights_iq() {
 
     iq[..2].copy_from_slice(&4096_i16.to_le_bytes());
     fs::write(root.join("sweep/tune-0001/wideband.sc16q11"), iq).unwrap();
-    arguments[0] = "identify-nr-sweep";
+    arguments[2] = "nr";
     let mut preview_args = arguments.clone();
     preview_args.push("--plan-only");
     let preview = run(root, &preview_args);
@@ -484,7 +502,14 @@ fn raster_replay_accounts_for_guarded_visits_and_preflights_iq() {
 
     let inferred = run(
         root,
-        &["identify-nr-sweep", "sweep", "--nr-raster", "--plan-only"],
+        &[
+            "identify",
+            "sweep",
+            "nr",
+            "sweep",
+            "--nr-raster",
+            "--plan-only",
+        ],
     );
     success(&inferred);
     let inferred: Value = serde_json::from_slice(&inferred.stdout).unwrap();
@@ -495,7 +520,7 @@ fn raster_replay_accounts_for_guarded_visits_and_preflights_iq() {
         json!([15_000, 30_000])
     );
 
-    preview_args[0] = "replay-sweep";
+    preview_args[2] = "combined";
     let combined_preview = run(root, &preview_args);
     success(&combined_preview);
     let combined_preview: Value = serde_json::from_slice(&combined_preview.stdout).unwrap();
@@ -511,7 +536,7 @@ fn raster_replay_accounts_for_guarded_visits_and_preflights_iq() {
         );
     }
 
-    preview_args[0] = "identify-nr-sweep";
+    preview_args[2] = "nr";
     preview_args.extend(["--output", "conflict.json"]);
     let conflict = run(root, &preview_args);
     assert!(!conflict.status.success());

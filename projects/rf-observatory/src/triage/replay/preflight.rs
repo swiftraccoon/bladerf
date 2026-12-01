@@ -8,11 +8,11 @@ use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
 use crate::signal_profile::{LteRange, SignalProfile};
 use crate::spectrum::USABLE_HALF_SPAN_HZ;
 use crate::{
-    MAX_CENTER_HZ, MIN_CENTER_HZ, SAMPLE_RATE, adsb, aprs, dmr, efergy, lora, morse, nr, ook, rds,
-    rs41, tpms, uat, wh51, ws90,
+    MAX_CENTER_HZ, MIN_CENTER_HZ, SAMPLE_RATE, adsb, aprs, dmr, lora, morse, nr, ook, rds, rs41,
 };
 
-use super::{BudgetUnit, ReplayLimits};
+use super::analyzers::Request;
+use super::{BudgetUnit, ReplayLimits, Selection, Sensor};
 use crate::triage::channel_sweep::Protocol;
 
 /// Independent upper bounds over all admitted integer-hertz readbacks.
@@ -62,11 +62,7 @@ enum Analyzer<'a> {
     Rds(&'a [u64]),
     Morse(&'a [morse::Profile]),
     Ook(u64),
-    Efergy(u64),
-    Wh51(u64),
-    Ws90(u64),
-    Tpms(u64),
-    Rs41(u64),
+    Sensor(Sensor, u64),
     Rs41RasterSource(rs41::raster::Bounds),
     Rs41Raster(rs41::raster::Bounds),
 }
@@ -75,18 +71,11 @@ impl Analyzer<'_> {
     fn budget(self, limits: &ReplayLimits) -> AnalyzerBudget {
         let (analyzer, max_budget_samples, budget_unit) = match self {
             Self::Aprs(_) => ("aprs", limits.max_total_samples, BudgetUnit::Iq),
-            Self::Channels(protocol, _) => {
-                let analyzer = match protocol {
-                    Protocol::Ais => "ais",
-                    Protocol::Dmr => "dmr",
-                    Protocol::Dect => "dect",
-                    Protocol::Halow => "halow",
-                    Protocol::Scm => "scm",
-                    Protocol::ScmPlus => "scm_plus",
-                    Protocol::Uat => "uat",
-                };
-                (analyzer, limits.max_total_samples, BudgetUnit::Iq)
-            }
+            Self::Channels(protocol, _) => (
+                protocol.report_key(),
+                limits.max_total_samples,
+                BudgetUnit::Iq,
+            ),
             Self::DmrRasterSource(_) => (
                 "dmr_raster_source",
                 limits.max_total_samples,
@@ -120,11 +109,11 @@ impl Analyzer<'_> {
                 BudgetUnit::Profile,
             ),
             Self::Ook(_) => ("ook", limits.max_total_samples, BudgetUnit::Iq),
-            Self::Efergy(_) => ("efergy", limits.max_total_samples, BudgetUnit::Iq),
-            Self::Wh51(_) => ("wh51", limits.max_total_samples, BudgetUnit::Iq),
-            Self::Ws90(_) => ("ws90", limits.max_total_samples, BudgetUnit::Iq),
-            Self::Tpms(_) => ("tpms", limits.max_total_samples, BudgetUnit::Iq),
-            Self::Rs41(_) => ("rs41", limits.max_total_samples, BudgetUnit::Iq),
+            Self::Sensor(sensor, _) => (
+                sensor.budget_name(),
+                limits.max_total_samples,
+                BudgetUnit::Iq,
+            ),
             Self::Rs41RasterSource(_) => (
                 "rs41_raster_source",
                 limits.max_total_samples,
@@ -207,46 +196,9 @@ impl Analyzer<'_> {
                 }
                 .is_covered(),
             ),
-            Self::Efergy(channel_hz) if samples >= efergy::MIN_SWEEP_SAMPLES => usize::from(
-                efergy::Channel {
-                    center_hz,
-                    channel_hz,
-                    sample_rate_hz: SAMPLE_RATE,
-                }
-                .is_covered(),
-            ),
-            Self::Wh51(channel_hz) if samples >= wh51::MIN_SWEEP_SAMPLES => usize::from(
-                wh51::Channel {
-                    center_hz,
-                    channel_hz,
-                    sample_rate_hz: SAMPLE_RATE,
-                }
-                .is_covered(),
-            ),
-            Self::Ws90(channel_hz) if samples >= ws90::MIN_SWEEP_SAMPLES => usize::from(
-                ws90::Channel {
-                    center_hz,
-                    channel_hz,
-                    sample_rate_hz: SAMPLE_RATE,
-                }
-                .is_covered(),
-            ),
-            Self::Tpms(channel_hz) if samples >= tpms::MIN_SWEEP_SAMPLES => usize::from(
-                tpms::Channel {
-                    center_hz,
-                    channel_hz,
-                    sample_rate_hz: SAMPLE_RATE,
-                }
-                .is_covered(),
-            ),
-            Self::Rs41(channel_hz) if samples >= rs41::MIN_SWEEP_SAMPLES => usize::from(
-                rs41::Channel {
-                    center_hz,
-                    channel_hz,
-                    sample_rate_hz: SAMPLE_RATE,
-                }
-                .is_covered(),
-            ),
+            Self::Sensor(sensor, channel_hz) => {
+                usize::from(sensor.can_replay(center_hz, channel_hz, samples))
+            }
             Self::Rs41RasterSource(bounds) | Self::Rs41Raster(bounds)
                 if samples >= rs41::MIN_SWEEP_SAMPLES =>
             {
@@ -267,8 +219,7 @@ fn lte_samples(center_hz: u64, range: LteRange, samples: u64) -> Result<u64> {
     if samples < lte::MIN_SWEEP_SAMPLES {
         return Ok(0);
     }
-    let Some((first, last)) = lte::covered_centers(center_hz, range.lower_hz, range.upper_hz)
-    else {
+    let Some((first, last)) = lte::covered_centers(center_hz, range) else {
         return Ok(0);
     };
     let carriers = (last - first) / lte::GRID_SPACING_HZ + 1;
@@ -328,6 +279,48 @@ fn nr_profiles(profile: &SignalProfile) -> Result<Vec<nr::Profile>> {
         .collect())
 }
 
+fn budget_lanes<'a>(
+    requests: &'a [Request],
+    nr_profiles: &'a [nr::Profile],
+    limits: &ReplayLimits,
+) -> Vec<(Analyzer<'a>, AnalyzerBudget)> {
+    let mut lanes = Vec::new();
+    for request in requests {
+        let lane = match request {
+            Request::Aprs(channels) => Analyzer::Aprs(channels),
+            Request::Channels(protocol, channels) => Analyzer::Channels(*protocol, channels),
+            Request::DmrRaster(bounds) => {
+                lanes.push(Analyzer::DmrRasterSource(*bounds));
+                Analyzer::DmrRaster(*bounds)
+            }
+            Request::Adsb => Analyzer::Adsb,
+            Request::Lora(profiles) => Analyzer::Lora(profiles),
+            Request::Lte(range, ..) => Analyzer::Lte(*range),
+            Request::NrProfiles(..) => Analyzer::Nr {
+                profiles: nr_profiles,
+                raster: false,
+            },
+            Request::NrRaster(..) => Analyzer::Nr {
+                profiles: nr_profiles,
+                raster: true,
+            },
+            Request::Rds(channels) => Analyzer::Rds(channels),
+            Request::Morse(profiles) => Analyzer::Morse(profiles),
+            Request::Ook(hz) => Analyzer::Ook(*hz),
+            Request::Sensor(sensor, hz) => Analyzer::Sensor(*sensor, *hz),
+            Request::Rs41Raster(bounds) => {
+                lanes.push(Analyzer::Rs41RasterSource(*bounds));
+                Analyzer::Rs41Raster(*bounds)
+            }
+        };
+        lanes.push(lane);
+    }
+    lanes
+        .into_iter()
+        .map(|lane| (lane, lane.budget(limits)))
+        .collect()
+}
+
 /// Bound replay work before tuning, using the nominal center and saved
 /// sample count of each planned dwell in one pass.
 ///
@@ -347,52 +340,8 @@ pub(crate) fn bound(
     let mut nr_profiles = nr_profiles(profile)?;
     nr_profiles.sort_unstable();
     nr_profiles.dedup();
-    let raster = profile.nr_raster_hz.is_some();
-    let mut analyzers: Vec<_> = [
-        (!profile.aprs_channel_hz.is_empty()).then_some(Analyzer::Aprs(&profile.aprs_channel_hz)),
-        (!profile.ais_channel_hz.is_empty())
-            .then_some(Analyzer::Channels(Protocol::Ais, &profile.ais_channel_hz)),
-        (!profile.dmr_channel_hz.is_empty())
-            .then_some(Analyzer::Channels(Protocol::Dmr, &profile.dmr_channel_hz)),
-        profile.dmr_raster_hz.map(Analyzer::DmrRasterSource),
-        profile.dmr_raster_hz.map(Analyzer::DmrRaster),
-        (!profile.dect_channel_hz.is_empty())
-            .then_some(Analyzer::Channels(Protocol::Dect, &profile.dect_channel_hz)),
-        (!profile.halow_channel_hz.is_empty()).then_some(Analyzer::Channels(
-            Protocol::Halow,
-            &profile.halow_channel_hz,
-        )),
-        (!profile.scm_channel_hz.is_empty())
-            .then_some(Analyzer::Channels(Protocol::Scm, &profile.scm_channel_hz)),
-        (!profile.scm_plus_channel_hz.is_empty()).then_some(Analyzer::Channels(
-            Protocol::ScmPlus,
-            &profile.scm_plus_channel_hz,
-        )),
-        profile.adsb.then_some(Analyzer::Adsb),
-        profile
-            .uat
-            .then_some(Analyzer::Channels(Protocol::Uat, &[uat::CHANNEL_HZ])),
-        (!profile.lora_profile.is_empty()).then_some(Analyzer::Lora(&profile.lora_profile)),
-        profile.lte_range_hz.map(Analyzer::Lte),
-        (raster || !nr_profiles.is_empty()).then_some(Analyzer::Nr {
-            profiles: &nr_profiles,
-            raster,
-        }),
-        (!profile.rds_channel_hz.is_empty()).then_some(Analyzer::Rds(&profile.rds_channel_hz)),
-        (!profile.morse_profile.is_empty()).then_some(Analyzer::Morse(&profile.morse_profile)),
-        profile.ook_channel_hz.map(Analyzer::Ook),
-        profile.efergy_channel_hz.map(Analyzer::Efergy),
-        profile.wh51_channel_hz.map(Analyzer::Wh51),
-        profile.ws90_channel_hz.map(Analyzer::Ws90),
-        profile.tpms_channel_hz.map(Analyzer::Tpms),
-        profile.rs41_channel_hz.map(Analyzer::Rs41),
-        profile.rs41_raster_hz.map(Analyzer::Rs41RasterSource),
-        profile.rs41_raster_hz.map(Analyzer::Rs41Raster),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|analyzer| (analyzer, analyzer.budget(&limits)))
-    .collect();
+    let requests = Selection::from(profile).requests()?;
+    let mut analyzers = budget_lanes(&requests, &nr_profiles, &limits);
     let tolerance = ACQUISITION_CENTER_TOLERANCE_HZ;
     let passes = u64::try_from(passes)?;
     for (center_hz, saved_samples) in dwells {
@@ -446,6 +395,7 @@ pub(crate) fn bound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{efergy, tpms, wh51, ws90};
 
     fn empty_profile() -> SignalProfile {
         SignalProfile {
@@ -462,13 +412,20 @@ mod tests {
             uat: false,
             lora_profile: Vec::new(),
             lora_packet_profile: Vec::new(),
+            lora_packet_dwell_ms: None,
             packet_interpretations: Default::default(),
             lte_range_hz: None,
             lte_pbch: false,
+            lte_sib1: false,
+            lte_paging: false,
+            lte_system_information: false,
             nr_profile: Vec::new(),
             nr_raster_hz: None,
             nr_scs_hz: Vec::new(),
             nr_pbch: false,
+            nr_sib1: false,
+            nr_paging: false,
+            nr_system_information: false,
             rds_channel_hz: Vec::new(),
             morse_profile: Vec::new(),
             ook_channel_hz: None,

@@ -1,6 +1,6 @@
-//! Qualify LTE FDD broadcast information using repeated CRC and radio-frame timing.
+//! Qualify LTE broadcast information using repeated CRC and radio-frame timing.
 
-mod bch;
+pub(super) mod bch;
 mod demod;
 mod payload;
 
@@ -10,9 +10,16 @@ use anyhow::Result;
 use rustfft::num_complex::Complex32;
 use serde::Serialize;
 
-use super::{Observation, REPEAT_CHANNEL_SAMPLES, check_stop};
+use super::{Observation, REPEAT_CHANNEL_SAMPLES, bands::Duplex, check_stop};
 
 const FRAME_CHANNEL_SAMPLES: usize = 2 * REPEAT_CHANNEL_SAMPLES;
+// A normal-CP TDD PSS useful symbol is 284 samples after its subframe-1
+// boundary. The preceding subframe-0 PBCH timing equals a hypothetical FDD
+// PSS 832 samples after the subframe-0 boundary, 1372 samples earlier.
+const TDD_PSS_AFTER_SUBFRAME_ZERO_PSS_SAMPLES: usize = 1372;
+// Extended CP: TDD PSS is 352 samples after subframe 1 and the hypothetical
+// FDD PSS is 832 samples after subframe 0, a 1440-sample separation.
+const TDD_EXTENDED_PSS_AFTER_SUBFRAME_ZERO_PSS_SAMPLES: usize = 1440;
 const FRAMES_PER_CODEWORD: usize = 4;
 const SYSTEM_FRAME_MODULUS: usize = 1024;
 const PORT_COUNTS: [u8; 3] = [1, 2, 4];
@@ -28,6 +35,18 @@ pub(super) struct Evidence {
 impl Evidence {
     pub(super) fn confirmed(&self) -> bool {
         !self.confirmations.is_empty()
+    }
+
+    /// First confirmed antenna count, MIB, PSS start, and CFO for anchoring.
+    pub(super) fn first_confirmation(&self) -> Option<(u8, payload::Mib, usize, f32)> {
+        let confirmation = self.confirmations.first()?;
+        let check = confirmation.checks.first()?;
+        Some((
+            confirmation.antenna_ports,
+            check.mib,
+            check.pss_start_channel_sample,
+            check.carrier_offset_hz,
+        ))
     }
 }
 
@@ -86,8 +105,28 @@ impl Decoder {
         iq: &[Complex32],
         pci: u16,
         observations: &[Observation],
+        duplex: Duplex,
+        extended_cp: bool,
         stop: &AtomicBool,
     ) -> Result<Evidence> {
+        let pss_offset = match (duplex, extended_cp) {
+            (Duplex::Fdd, _) => 0,
+            (Duplex::Tdd, false) => TDD_PSS_AFTER_SUBFRAME_ZERO_PSS_SAMPLES,
+            (Duplex::Tdd, true) => TDD_EXTENDED_PSS_AFTER_SUBFRAME_ZERO_PSS_SAMPLES,
+        };
+        let scheduled_observations: Vec<_> = observations
+            .iter()
+            .filter_map(|observation| {
+                observation
+                    .pss_start_channel_sample
+                    .checked_sub(pss_offset)
+                    .map(|pss_start_channel_sample| Observation {
+                        pss_start_channel_sample,
+                        ..*observation
+                    })
+            })
+            .collect();
+        let observations = scheduled_observations.as_slice();
         let mut radio_frames = Vec::new();
         let observed = || observations.iter().filter(|hit| hit.subframe == 0);
         let mut scheduled_radio_frames = 0;
@@ -107,9 +146,9 @@ impl Decoder {
                     hit.pss_start_channel_sample < predicted + FRAME_CHANNEL_SAMPLES / 2
                 });
                 let start = observed.map_or(predicted, |hit| hit.pss_start_channel_sample);
-                if let Some(block) = self.demodulator.extract(iq, start, pci) {
+                if let Some(block) = self.demodulator.extract(iq, start, pci, extended_cp) {
                     radio_frames.push(RadioFrame {
-                        pss_start_channel_sample: start,
+                        pss_start_channel_sample: start.saturating_add(pss_offset),
                         pss_observed: observed.is_some(),
                         frame_offset,
                         block,
@@ -211,7 +250,13 @@ fn decode_check(
     pci: u16,
     antenna_ports: u8,
 ) -> Option<Check> {
-    let bits = bch::seen_bits(soft_bits, phase, pci, antenna_ports)?;
+    let bits = bch::seen_bits_with_frame_bits(
+        soft_bits,
+        phase,
+        pci,
+        antenna_ports,
+        first.block.frame_bits,
+    )?;
     let mib = payload::decode(bits, phase)?;
     Some(Check {
         pss_start_channel_sample: first.pss_start_channel_sample,
@@ -227,7 +272,7 @@ fn decode_check(
 mod tests {
     use super::*;
     use bch::tests::REFERENCE;
-    use demod::tests::{PSS_START, fixture};
+    use demod::tests::{PSS_START, fixture, fixture_extended};
 
     fn frame(quarter: usize, observed_offset: usize) -> RadioFrame {
         let soft_bits = std::array::from_fn(|index| {
@@ -241,7 +286,11 @@ mod tests {
             pss_start_channel_sample: observed_offset * FRAME_CHANNEL_SAMPLES,
             pss_observed: true,
             frame_offset: observed_offset,
-            block: demod::Block { llrs, cfo_hz: 0.0 },
+            block: demod::Block {
+                llrs,
+                frame_bits: 480,
+                cfo_hz: 0.0,
+            },
         }
     }
 
@@ -277,9 +326,11 @@ mod tests {
             subframe,
             pss_score: 1.0,
             sss_score: 1.0,
+            carrier_offset_hz: 0.0,
         });
         let stop = AtomicBool::new(false);
-        let evidence = Decoder::new().examine(&iq, 235, &observations, &stop)?;
+        let evidence =
+            Decoder::new().examine(&iq, 235, &observations, Duplex::Fdd, false, &stop)?;
         assert_eq!(evidence.subframe_zero_observations, 1);
         assert_eq!(evidence.complete_blocks, 2);
         let [confirmed] = evidence.confirmations.as_slice() else {
@@ -293,6 +344,80 @@ mod tests {
         assert!(second.pss_observed);
         assert_eq!(first.mib.system_frame_number(), 625);
         assert_eq!(second.mib.system_frame_number(), 626);
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_tdd_broadcast_from_dwpts_pss_timing() -> Result<()> {
+        let mut iq = vec![Complex32::default(); 2 * FRAME_CHANNEL_SAMPLES];
+        for (index, quarter) in [1, 2].into_iter().enumerate() {
+            let block = fixture(2, 1800.0, quarter);
+            let offset = index * FRAME_CHANNEL_SAMPLES;
+            iq[offset..offset + block.len()].copy_from_slice(&block);
+        }
+        let observations = [(1, 5), (2, 0), (3, 5)].map(|(half_frame, subframe)| Observation {
+            pss_start_channel_sample: PSS_START
+                + half_frame * REPEAT_CHANNEL_SAMPLES
+                + TDD_PSS_AFTER_SUBFRAME_ZERO_PSS_SAMPLES,
+            subframe,
+            pss_score: 1.0,
+            sss_score: 1.0,
+            carrier_offset_hz: 0.0,
+        });
+        let stop = AtomicBool::new(false);
+        let evidence =
+            Decoder::new().examine(&iq, 235, &observations, Duplex::Tdd, false, &stop)?;
+        assert_eq!(evidence.complete_blocks, 2);
+        let [confirmed] = evidence.confirmations.as_slice() else {
+            panic!("expected one confirmed TDD antenna and phase hypothesis");
+        };
+        let [first, second] = confirmed.checks.as_slice() else {
+            panic!("expected two independent TDD frame checks");
+        };
+        assert_eq!(
+            first.pss_start_channel_sample,
+            PSS_START + TDD_PSS_AFTER_SUBFRAME_ZERO_PSS_SAMPLES
+        );
+        assert_eq!(
+            second.pss_start_channel_sample,
+            PSS_START + FRAME_CHANNEL_SAMPLES + TDD_PSS_AFTER_SUBFRAME_ZERO_PSS_SAMPLES
+        );
+        assert_eq!(first.mib.system_frame_number(), 625);
+        assert_eq!(second.mib.system_frame_number(), 626);
+
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_tdd_extended_cp_broadcast() -> Result<()> {
+        let mut iq = vec![Complex32::default(); 2 * FRAME_CHANNEL_SAMPLES];
+        for (index, quarter) in [1, 2].into_iter().enumerate() {
+            let block = fixture_extended(2, 1800.0, quarter);
+            let offset = index * FRAME_CHANNEL_SAMPLES;
+            iq[offset..offset + block.len()].copy_from_slice(&block);
+        }
+        let observations = [(1, 5), (2, 0), (3, 5)].map(|(half_frame, subframe)| Observation {
+            pss_start_channel_sample: PSS_START
+                + half_frame * REPEAT_CHANNEL_SAMPLES
+                + TDD_EXTENDED_PSS_AFTER_SUBFRAME_ZERO_PSS_SAMPLES,
+            subframe,
+            pss_score: 1.0,
+            sss_score: 1.0,
+            carrier_offset_hz: 0.0,
+        });
+        let stop = AtomicBool::new(false);
+        let evidence = Decoder::new().examine(&iq, 235, &observations, Duplex::Tdd, true, &stop)?;
+        assert_eq!(evidence.complete_blocks, 2);
+        let [confirmed] = evidence.confirmations.as_slice() else {
+            panic!("expected one confirmed TDD extended-CP hypothesis");
+        };
+        assert_eq!(confirmed.antenna_ports, 2);
+        let frame_numbers: Vec<_> = confirmed
+            .checks
+            .iter()
+            .map(|check| check.mib.system_frame_number())
+            .collect();
+        assert_eq!(frame_numbers, [625, 626]);
         Ok(())
     }
 }

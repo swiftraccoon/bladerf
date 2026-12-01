@@ -3,10 +3,14 @@
 mod bands;
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+
+pub(crate) use bladerf_sweep::{
+    Band, BandDwell, MAX_DWELL_MS, MAX_REQUESTED_BANDS, covers, observed_bands, verify_band_dwells,
+};
+use bladerf_sweep::{validate_requested_bands, verify_band_dwell};
 
 use crate::receiver::ACQUISITION_CENTER_TOLERANCE_HZ;
 use crate::spectrum::{CENTER_GUARD_HZ, USABLE_HALF_SPAN_HZ};
@@ -19,12 +23,9 @@ use super::series_follow_up::activity::FollowUp as ActivityFollowUp;
 use super::triage_follow_up::FollowUp;
 
 const PAIR_SPACING_HZ: u64 = 7_800_000;
-pub(crate) const MAX_DWELL_MS: u64 = 10_000;
-pub(crate) const MAX_TUNES: usize = 500;
+pub(crate) use bladerf_sweep::MAX_TUNES_PER_PASS as MAX_TUNES;
 pub(crate) const MAX_PASSES: usize = 16;
 pub(crate) const MAX_TOTAL_DWELLS: usize = 2_000;
-/// Maximum number of band arguments accepted for a sparse sweep or coverage report.
-pub(crate) const MAX_REQUESTED_BANDS: usize = 32;
 const BYTES_PER_SAMPLE: u64 = 4;
 const SAMPLES_PER_MS: u64 = SAMPLE_RATE as u64 / 1_000;
 
@@ -69,62 +70,6 @@ fn parse_dwell_ms(value: &str) -> Result<u64> {
     Ok(dwell_ms)
 }
 
-/// Half-open frequency bounds in integer hertz.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
-pub(crate) struct Band {
-    pub(super) lower_hz: u64,
-    pub(super) upper_hz: u64,
-}
-
-impl Band {
-    /// Create a nonempty half-open band in hertz.
-    ///
-    /// # Errors
-    /// Rejects a zero lower bound or non-increasing bounds.
-    pub(crate) fn new(lower_hz: u64, upper_hz: u64) -> Result<Self> {
-        let band = Self { lower_hz, upper_hz };
-        ensure!(
-            band.is_valid_request(),
-            "band must satisfy 0 < LOWER_HZ < UPPER_HZ"
-        );
-        Ok(band)
-    }
-
-    /// Parse inclusive lower and exclusive upper hertz bounds separated by a colon.
-    ///
-    /// # Errors
-    /// Rejects a missing, non-integer, zero lower, or non-increasing bound.
-    pub(crate) fn parse(value: &str) -> Result<Self> {
-        let (lower, upper) = value
-            .split_once(':')
-            .context("expected LOWER_HZ:UPPER_HZ")?;
-        let lower_hz = lower.parse().context("invalid lower frequency in hertz")?;
-        let upper_hz = upper.parse().context("invalid upper frequency in hertz")?;
-        Self::new(lower_hz, upper_hz)
-    }
-
-    /// Return the inclusive lower and exclusive upper bounds in hertz.
-    pub(crate) fn bounds(self) -> Range<u64> {
-        self.lower_hz..self.upper_hz
-    }
-
-    fn is_valid_request(self) -> bool {
-        self.lower_hz > 0 && self.lower_hz < self.upper_hz
-    }
-
-    /// Whether this span contains the entire nonempty half-open interval.
-    pub(crate) fn contains_interval(self, lower_hz: u64, upper_hz: u64) -> bool {
-        self.lower_hz <= lower_hz && lower_hz < upper_hz && upper_hz <= self.upper_hz
-    }
-
-    /// Whether one observed span contains the complete requested band.
-    pub(crate) fn is_covered_by(self, spans: impl IntoIterator<Item = Self>) -> bool {
-        spans
-            .into_iter()
-            .any(|span| span.contains_interval(self.lower_hz, self.upper_hz))
-    }
-}
-
 /// Requested band and optional minimum saved time in each pass.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BandRequest {
@@ -142,18 +87,10 @@ impl BandRequest {
                 parse_dwell_ms(dwell).map(|dwell| (bounds, Some(dwell)))
             })?;
         Ok(Self {
-            band: Band::parse(bounds)?,
+            band: bounds.parse()?,
             minimum_dwell_ms,
         })
     }
-}
-
-/// Minimum dwell duration for a complete requested band.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub(crate) struct BandDwell {
-    #[serde(flatten)]
-    band: Band,
-    minimum_dwell_ms: u64,
 }
 
 /// Guarded dwells inserted before each group of background visits.
@@ -464,40 +401,6 @@ pub(super) fn preferred_profile_center(band: Band) -> Result<u64> {
         })
 }
 
-/// Half-open spans of complete activity cells at zero margin. A nonzero
-/// margin retains their intersection across all accepted center displacements.
-pub(crate) fn observed_bands(center_hz: u64, margin_hz: u64) -> [Band; 2] {
-    let outer_offset = (USABLE_HALF_SPAN_HZ as u64).saturating_sub(margin_hz);
-    let inner_offset = (CENTER_GUARD_HZ as u64).saturating_add(margin_hz);
-    [
-        Band {
-            lower_hz: center_hz.saturating_sub(outer_offset),
-            upper_hz: center_hz.saturating_sub(inner_offset),
-        },
-        Band {
-            lower_hz: center_hz.saturating_add(inner_offset),
-            upper_hz: center_hz.saturating_add(outer_offset),
-        },
-    ]
-}
-
-/// Whether the union of the spans covers the nonempty half-open request.
-pub(crate) fn covers(lower_hz: u64, upper_hz: u64, bands: impl IntoIterator<Item = Band>) -> bool {
-    let mut bands: Vec<_> = bands.into_iter().collect();
-    bands.sort_unstable_by_key(|band| band.lower_hz);
-    let mut covered_to = lower_hz;
-    for band in bands {
-        if band.lower_hz > covered_to {
-            break;
-        }
-        covered_to = covered_to.max(band.upper_hz);
-        if covered_to >= upper_hz {
-            return true;
-        }
-    }
-    false
-}
-
 pub(super) fn plan(lower_hz: u64, upper_hz: u64, dwell_ms: u64, max_iq_bytes: u64) -> Result<Plan> {
     ensure!(
         lower_hz >= MIN_CENTER_HZ && upper_hz <= MAX_CENTER_HZ && lower_hz < upper_hz,
@@ -653,66 +556,7 @@ pub(crate) fn normalize_bands(requested: &mut Vec<Band>) -> Result<()> {
     );
     requested.sort_unstable();
     requested.dedup();
-    validate_requested_bands(requested)
-}
-
-/// Validate nonempty, strictly sorted, unique requested bands from a receipt.
-pub(crate) fn validate_requested_bands(requested: &[Band]) -> Result<()> {
-    ensure!(
-        (1..=MAX_REQUESTED_BANDS).contains(&requested.len())
-            && requested.iter().all(|band| band.is_valid_request())
-            && requested.is_sorted_by(|left, right| left < right),
-        "requested bands must contain 1 through {MAX_REQUESTED_BANDS} strictly ordered valid intervals"
-    );
-    Ok(())
-}
-
-/// Require a single complete span and minimum saved duration for each band.
-///
-/// The requested bands must be sorted and unique.
-///
-/// # Errors
-/// Rejects invalid duration overrides or a band missing a qualifying dwell.
-pub(crate) fn verify_band_dwells(
-    requested: &[Band],
-    requested_dwells: &[BandDwell],
-    default_ms: u64,
-    dwells: impl Iterator<Item = ([Band; 2], u64)> + Clone,
-) -> Result<()> {
-    ensure!(
-        (1..=MAX_DWELL_MS).contains(&default_ms),
-        "sweep dwell must be 1..={MAX_DWELL_MS} milliseconds"
-    );
-    ensure!(
-        requested_dwells.is_sorted_by(|left, right| left.band < right.band)
-            && requested_dwells.iter().all(|request| {
-                (1..=MAX_DWELL_MS).contains(&request.minimum_dwell_ms)
-                    && request.minimum_dwell_ms != default_ms
-                    && requested.binary_search(&request.band).is_ok()
-            }),
-        "sweep band dwell overrides must name distinct requested bands in order with valid nondefault durations"
-    );
-    for &band in requested {
-        let minimum = requested_dwells
-            .binary_search_by_key(&band, |request| request.band)
-            .map_or(default_ms, |index| requested_dwells[index].minimum_dwell_ms);
-        verify_band_dwell(band, minimum, dwells.clone())?;
-    }
-    Ok(())
-}
-
-fn verify_band_dwell(
-    band: Band,
-    minimum: u64,
-    mut dwells: impl Iterator<Item = ([Band; 2], u64)>,
-) -> Result<()> {
-    ensure!(
-        dwells.any(|(spans, dwell)| dwell >= minimum && band.is_covered_by(spans)),
-        "no single dwell covers the complete requested band {}..{} Hz for {minimum} ms",
-        band.lower_hz,
-        band.upper_hz
-    );
-    Ok(())
+    Ok(validate_requested_bands(requested)?)
 }
 
 #[cfg(test)]

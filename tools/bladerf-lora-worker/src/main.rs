@@ -1,5 +1,7 @@
 //! Decode an admitted channel-centered CF32 recording in a file-only process.
 
+#![forbid(unsafe_code)]
+
 mod archive;
 mod input;
 

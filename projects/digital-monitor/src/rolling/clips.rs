@@ -644,6 +644,8 @@ impl ClipFile {
 pub(super) struct ClipReport {
     #[serde(rename = "receipt_sha256")]
     receipt: EvidenceFile,
+    pub(super) component_clips: usize,
+    pub(super) narrow_candidate_clips: usize,
     clip_count: usize,
     iq_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -886,6 +888,8 @@ pub(super) fn retain(
         limit,
         selection,
     )?;
+    let narrow_candidate_clips = selected.iter().filter(|clip| clip.independent).count();
+    let component_clips = selected.len() - narrow_candidate_clips;
     let mut selected: Vec<_> = selected
         .into_iter()
         .map(PlannedClip::Survey)
@@ -1132,6 +1136,8 @@ pub(super) fn retain(
     );
     Ok(ClipReport {
         receipt: proof,
+        component_clips,
+        narrow_candidate_clips,
         clip_count: records.len(),
         iq_bytes,
         band_burst_clips: retain_long_band_burst.then_some(u64::from(long_clip.is_some())),

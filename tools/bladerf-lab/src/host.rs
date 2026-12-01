@@ -202,8 +202,7 @@ fn setup_steps(args: &SetupArgs) -> Result<Vec<SetupStep>> {
             "fmt-devel",
             "gmp-devel",
             "boost-devel",
-            "fontconfig-devel",
-            "freetype-devel",
+            "cairo-devel",
             "curl",
             "usbutils",
         ]

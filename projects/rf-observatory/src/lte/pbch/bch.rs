@@ -67,13 +67,27 @@ const PARITY_FROM_LOWER_PREDECESSOR: [usize; STATE_COUNT] = {
 /// block at the hypothesized phase. Returns the 24 bits in transmission order
 /// when the best tail-biting path passes the CRC for the given antenna count.
 /// Erased, non-finite or invalid inputs produce no result.
+#[cfg(test)]
 pub(super) fn seen_bits(
     llrs: &[[f32; FRAME_BITS]],
     first_phase: usize,
     pci: u16,
     antenna_ports: u8,
 ) -> Option<[u8; MIB_BITS]> {
-    if first_phase >= FRAMES_PER_BLOCK
+    seen_bits_with_frame_bits(llrs, first_phase, pci, antenna_ports, FRAME_BITS)
+}
+
+/// Decode MIB bits with an explicit coded-bit count per 10 ms quarter.
+/// Normal CP uses 480 bits and extended CP uses 432 bits.
+pub(super) fn seen_bits_with_frame_bits(
+    llrs: &[[f32; FRAME_BITS]],
+    first_phase: usize,
+    pci: u16,
+    antenna_ports: u8,
+    frame_bits: usize,
+) -> Option<[u8; MIB_BITS]> {
+    if !matches!(frame_bits, 432 | FRAME_BITS)
+        || first_phase >= FRAMES_PER_BLOCK
         || llrs.is_empty()
         || llrs.len() > FRAMES_PER_BLOCK - first_phase
         || pci > 503
@@ -87,9 +101,14 @@ pub(super) fn seen_bits(
         _ => return None,
     };
     let mut mother = [[0.0; GENERATORS.len()]; CODE_INPUT_BITS];
-    let offset = first_phase * FRAME_BITS;
+    let offset = first_phase * frame_bits;
     let signs = gold(u32::from(pci)).skip(offset);
-    for (index, (&llr, bit)) in llrs.iter().flatten().zip(signs).enumerate() {
+    for (index, (&llr, bit)) in llrs
+        .iter()
+        .flat_map(|frame| &frame[..frame_bits])
+        .zip(signs)
+        .enumerate()
+    {
         if !llr.is_finite() {
             return None;
         }
@@ -107,6 +126,135 @@ pub(super) fn seen_bits(
     let path = decode_tail_biting(&mother);
     let mib = std::array::from_fn(|index| ((path >> (CODE_INPUT_BITS - 1 - index)) & 1) as u8);
     ((path as u16 ^ mask) == crc16(&mib)).then_some(mib)
+}
+
+/// CRC-16 value over bits in transmission order (no antenna/RNTI mask).
+pub(crate) fn crc16_value(bits: &[u8]) -> u16 {
+    let mut crc = 0;
+    for &bit in bits {
+        let feedback = (crc >> (CRC_BITS - 1)) ^ u16::from(bit & 1);
+        crc <<= 1;
+        if feedback != 0 {
+            crc ^= CRC16_POLYNOMIAL;
+        }
+    }
+    crc
+}
+
+fn stream_order_for(input_bits: usize) -> Vec<usize> {
+    let rows = input_bits.div_ceil(PERMUTED_COLUMNS.len());
+    let padding = rows * PERMUTED_COLUMNS.len() - input_bits;
+    let mut order = Vec::with_capacity(input_bits);
+    for column in PERMUTED_COLUMNS {
+        for row in 0..rows {
+            let padded_index = row * PERMUTED_COLUMNS.len() + column;
+            if padded_index >= padding {
+                order.push(padded_index - padding);
+            }
+        }
+    }
+    order
+}
+
+fn advance_trellis_generic(
+    steps: &[BranchMetrics],
+    mut paths: [Path; STATE_COUNT],
+) -> [Path; STATE_COUNT] {
+    for branches in steps {
+        paths = std::array::from_fn(|state| {
+            let lower = paths[state / 2];
+            let upper = paths[state / 2 + STATE_COUNT / 2];
+            let branch = branches[PARITY_FROM_LOWER_PREDECESSOR[state]];
+            let lower_metric = lower.metric + branch;
+            let upper_metric = upper.metric - branch;
+            let (metric, bits) = if lower_metric >= upper_metric {
+                (lower_metric, lower.bits)
+            } else {
+                (upper_metric, upper.bits)
+            };
+            Path {
+                metric,
+                bits: (bits << 1) | (state as u64 & 1),
+            }
+        });
+    }
+    paths
+}
+
+/// Decode a tail-biting convolutional codeword after circular-buffer rate
+/// dematching. `llrs` are the descrambled rate-matched soft bits in
+/// transmission order (positive favors bit 0); `input_bits` includes CRC.
+pub(crate) fn decode_convolutional_rate_matched(
+    llrs: &[f32],
+    input_bits: usize,
+) -> Option<Vec<u8>> {
+    if input_bits == 0 || input_bits + 6 > 64 || llrs.iter().any(|llr| !llr.is_finite()) {
+        return None;
+    }
+    if llrs.iter().all(|&llr| llr == 0.0) {
+        return None;
+    }
+    let order = stream_order_for(input_bits);
+    if order.len() != input_bits {
+        return None;
+    }
+    let mut mother = vec![[0.0_f64; GENERATORS.len()]; input_bits];
+    for (index, &llr) in llrs.iter().enumerate() {
+        let circular = index % (input_bits * GENERATORS.len());
+        let stream = circular / input_bits;
+        let bit_index = order[circular % input_bits];
+        mother[bit_index][stream] += f64::from(llr);
+    }
+    if mother.iter().flatten().all(|&llr| llr == 0.0) {
+        return None;
+    }
+    let steps: Vec<BranchMetrics> = mother
+        .iter()
+        .map(|row| {
+            std::array::from_fn(|parities| {
+                row.iter()
+                    .enumerate()
+                    .map(|(stream, &llr)| {
+                        if parities & (1 << stream) == 0 {
+                            llr
+                        } else {
+                            -llr
+                        }
+                    })
+                    .sum()
+            })
+        })
+        .collect();
+    let unrestricted = advance_trellis_generic(&steps, std::array::from_fn(Path::from_state));
+    let mut end_states: [_; STATE_COUNT] = std::array::from_fn(|state| state);
+    end_states.sort_unstable_by(|&a, &b| {
+        unrestricted[b]
+            .metric
+            .total_cmp(&unrestricted[a].metric)
+            .then_with(|| a.cmp(&b))
+    });
+    let mut best = Path::UNREACHABLE;
+    for state in end_states {
+        let bound = unrestricted[state];
+        if bound.metric <= best.metric {
+            break;
+        }
+        let path = if bound.bits >> input_bits == state as u64 {
+            bound
+        } else {
+            let mut initial = [Path::UNREACHABLE; STATE_COUNT];
+            initial[state] = Path::from_state(state);
+            advance_trellis_generic(&steps, initial)[state]
+        };
+        if path.metric > best.metric {
+            best = path;
+        }
+    }
+    best.metric.is_finite().then(|| {
+        (0..input_bits)
+            .map(|index| ((best.bits >> (input_bits - 1 - index)) & 1) as u8)
+            .collect()
+    })
 }
 
 fn crc16(bits: &[u8; MIB_BITS]) -> u16 {
@@ -270,6 +418,17 @@ pub(super) mod tests {
             );
         }
         assert_eq!(seen_bits(&llrs, 0, PCI, 2), Some(expected()));
+    }
+
+    #[test]
+    fn recovers_extended_cp_quarter_with_432_coded_bits() {
+        let mut llrs = reference();
+        llrs[0][432..].fill(f32::INFINITY);
+        assert_eq!(
+            seen_bits_with_frame_bits(&llrs[..1], 0, PCI, 2, 432),
+            Some(expected())
+        );
+        assert_eq!(seen_bits_with_frame_bits(&llrs[..1], 0, PCI, 2, 433), None);
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub(crate) mod rds_sweep;
 pub(crate) mod replay;
 pub(crate) mod rs41_raster;
 pub(crate) mod sampling;
+pub(crate) mod scorecard;
 mod selection;
 pub(crate) mod sensor_sweep;
 pub(crate) mod series;

@@ -159,7 +159,9 @@ fn read_channel(root: &Path, channel_hz: u64) -> Value {
     read_report(
         root,
         &[
-            "identify-scm-plus",
+            "identify",
+            "iq",
+            "scm-plus",
             IQ_FILE,
             "--center-hz",
             &CENTER_HZ.to_string(),
@@ -188,7 +190,9 @@ fn two_scm_plus_channels_share_one_bound_iq_prefix_and_keep_separate_budgets() {
     let dedicated = read_report(
         root,
         &[
-            "identify-scm-plus-sweep",
+            "identify",
+            "sweep",
+            "scm-plus",
             ".",
             "--channel-hz",
             &second_hz.to_string(),
@@ -246,7 +250,9 @@ fn two_scm_plus_channels_share_one_bound_iq_prefix_and_keep_separate_budgets() {
     }
 
     let replay = [
-        "replay-sweep",
+        "identify",
+        "sweep",
+        "combined",
         ".",
         "--signal-profile",
         PROFILE_FILE,
@@ -315,7 +321,9 @@ fn legacy_scm_and_scm_plus_retain_distinct_identities_in_one_shared_dwell() {
     let scalar = read_report(
         root,
         &[
-            "identify-scm",
+            "identify",
+            "iq",
+            "scm",
             IQ_FILE,
             "--center-hz",
             &CENTER_HZ.to_string(),
@@ -341,7 +349,9 @@ fn legacy_scm_and_scm_plus_retain_distinct_identities_in_one_shared_dwell() {
     let dedicated = read_report(
         root,
         &[
-            "identify-scm-sweep",
+            "identify",
+            "sweep",
+            "scm",
             ".",
             "--channel-hz",
             &legacy_hz,
@@ -366,7 +376,9 @@ fn legacy_scm_and_scm_plus_retain_distinct_identities_in_one_shared_dwell() {
     let shared = read_report(
         root,
         &[
-            "replay-sweep",
+            "identify",
+            "sweep",
+            "combined",
             ".",
             "--signal-profile",
             PROFILE_FILE,
@@ -377,7 +389,9 @@ fn legacy_scm_and_scm_plus_retain_distinct_identities_in_one_shared_dwell() {
     let separate = read_report(
         root,
         &[
-            "replay-sweep",
+            "identify",
+            "sweep",
+            "combined",
             ".",
             "--scm-channel-hz",
             &legacy_hz,

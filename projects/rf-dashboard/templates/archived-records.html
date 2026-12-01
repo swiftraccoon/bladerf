@@ -1,0 +1,12 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Archived records · RF Observatory</title><link rel="stylesheet" href="/assets/console.css"></head>
+<body><main class="wrap record-page"><a href="/archive">← Decoded archive</a><h1>Archived records</h1>
+<p><a href="/archive/{{ name }}">Download this capture’s decoded observations</a></p>
+{% for item in rows %}{% if let Some(row) = item %}<article class="record-entry"><h2>{{ row.protocol }}</h2>
+{% if let Some(tx) = row.transmitter %}<p>Transmitter / source <code>{{ tx }}</code></p>{% endif %}
+{% if let Some(hz) = row.frequency_hz %}<p>{{ crate::view::format_frequency(**hz) }}</p>{% endif %}
+<p class="frame-message">{{ row.message }}</p><details><summary>Decoder fields</summary><pre>{{ row.decoder_fields }}</pre></details></article>{% else %}<p>This record exceeds the 64 KiB browser preview. Download the capture to read it in full.</p>{% endif %}{% endfor %}
+{% if limit_reached %}<p>This capture exceeds the browser decompression limit. The download contains all remaining records.</p>{% endif %}
+<nav class="pagination" aria-label="Archived record pages">
+{% if page > 1 %}<a href="?page={{ page - 1 }}">Previous</a>{% endif %}<span>Page {{ page }}</span>
+{% if more %}<a href="?page={{ page + 1 }}">Next</a>{% endif %}</nav></main></body></html>

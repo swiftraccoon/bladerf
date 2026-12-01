@@ -16,7 +16,8 @@ git -C repos/FutureSDR apply --check ../../patches/futuresdr-lora-file-replay.pa
 git -C repos/FutureSDR apply ../../patches/futuresdr-lora-file-replay.patch
 ```
 
-The patch makes the radio dependencies optional and adds observed sync
+The patch makes hardware and network packet-forwarder dependencies optional
+for file-only decoding and adds observed sync
 symbols to the receiver's annotated output. Check an already patched
 checkout with `git -C repos/FutureSDR apply --reverse --check ../../patches/futuresdr-lora-file-replay.patch`.
 

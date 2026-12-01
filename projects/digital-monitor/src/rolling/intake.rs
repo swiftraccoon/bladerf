@@ -296,20 +296,29 @@ mod tests {
     };
 
     fn fixture(root: &Path, index: usize, first_sample_ns: i64) -> (PathBuf, Value) {
+        fixture_with_settings(root, index, first_sample_ns, SETTINGS)
+    }
+
+    fn fixture_with_settings(
+        root: &Path,
+        index: usize,
+        first_sample_ns: i64,
+        settings: SegmentSettings,
+    ) -> (PathBuf, Value) {
         let directory = root.join(format!("{:06}", index + 1));
         fs::create_dir(&directory).unwrap();
-        let iq = vec![0; SETTINGS.exact_samples as usize * 4];
+        let iq = vec![0; settings.exact_samples as usize * 4];
         fs::write(directory.join(IQ_NAME), &iq).unwrap();
         let mut sidecar = json!({
             "format": "SC16_Q11",
             "dtype": "<i2",
             "interleave": "I,Q",
             "complex_scale": 2048,
-            "frequency_hz": SETTINGS.center_frequency_hz,
+            "frequency_hz": settings.center_frequency_hz,
             "sample_rate_hz": SAMPLE_RATE_HZ,
             "bandwidth_hz": SAMPLE_RATE_HZ,
-            "num_samples": SETTINGS.exact_samples,
-            "gain_db": SETTINGS.gain_db,
+            "num_samples": settings.exact_samples,
+            "gain_db": settings.gain_db,
             "gain_mode": "manual",
             "bias_tee_enabled": false,
             "channel": "RX1",
@@ -317,16 +326,16 @@ mod tests {
             "required_fpga_version": "0.16.0"
         });
         if index == 0 {
-            sidecar["discarded_initial_samples"] = json!(SETTINGS.discarded_initial_samples);
+            sidecar["discarded_initial_samples"] = json!(settings.discarded_initial_samples);
         }
         let sidecar = serde_json::to_vec(&sidecar).unwrap();
         fs::write(directory.join(SIDECAR_NAME), &sidecar).unwrap();
-        let end = first_sample_ns + SETTINGS.exact_samples as i64 * SAMPLE_PERIOD_NS;
+        let end = first_sample_ns + settings.exact_samples as i64 * SAMPLE_PERIOD_NS;
         let receipt = json!({
             "schema_version": 1,
             "index": index,
-            "start_sample": index as u64 * SETTINGS.exact_samples,
-            "num_samples": SETTINGS.exact_samples,
+            "start_sample": index as u64 * settings.exact_samples,
+            "num_samples": settings.exact_samples,
             "first_sample_ns": first_sample_ns,
             "end_sample_exclusive_ns": end,
             "witness_start_ns": end,
@@ -424,10 +433,17 @@ mod tests {
     }
 
     fn released_input(root: &Path) -> (ValidatedSegment, Detection, PathBuf, PathBuf) {
+        released_input_with_settings(root, SETTINGS)
+    }
+
+    fn released_input_with_settings(
+        root: &Path,
+        settings: SegmentSettings,
+    ) -> (ValidatedSegment, Detection, PathBuf, PathBuf) {
         let captures = root.join("captures");
         fs::create_dir(&captures).unwrap();
-        let (directory, _) = fixture(&captures, 0, -101);
-        let segment = read_segment(&captures, SETTINGS, 0, None).unwrap().unwrap();
+        let (directory, _) = fixture_with_settings(&captures, 0, -101, settings);
+        let segment = read_segment(&captures, settings, 0, None).unwrap().unwrap();
         let report_dir = root.join("segments/000001");
         fs::create_dir_all(report_dir.join("survey")).unwrap();
         let events = br#"{"events":[]}"#;
@@ -448,6 +464,89 @@ mod tests {
             wifi_activity_windows: None,
         };
         (segment, detection, directory, report_dir)
+    }
+
+    #[test]
+    fn retirement_checkpoints_survey_and_clip_counts_before_removing_their_files() -> Result<()> {
+        use crate::rolling::{Record, RetiredPrefix, clips, detection::Event};
+
+        let root = tempfile::tempdir()?;
+        let (segment, mut detection, directory, reports) = released_input_with_settings(
+            root.path(),
+            SegmentSettings {
+                exact_samples: SEGMENT_SAMPLES,
+                ..SETTINGS
+            },
+        );
+        detection.events.push(Event {
+            start_sample: 0,
+            end_sample_exclusive: SETTINGS.exact_samples,
+            lower_frequency_hz: SETTINGS.center_frequency_hz + 200_000,
+            upper_frequency_hz_exclusive: SETTINGS.center_frequency_hz + 300_000,
+            peak_excess_db: 10.0,
+            hit_tile_count: 1,
+            narrow_contrast_db: None,
+        });
+        detection.active_window_count = 1;
+        detection.component_count = 1;
+        detection.retained_component_count = 1;
+        let events = serde_json::to_vec(&json!({ "events": detection.events }))?;
+        fs::write(reports.join("survey/events.json"), &events)?;
+        detection.event_report_sha256 = format!("{:x}", Sha256::digest(events));
+
+        let stop = AtomicBool::new(false);
+        let clips = clips::retain(
+            &segment,
+            &detection,
+            None,
+            clips::RetainOptions {
+                selection: clips::ClipSelection::Activity,
+                limit: 1,
+                probe_program: None,
+                wifi_spans: None,
+                band_bursts: None,
+                retain_long_band_burst: false,
+                retain_short_band_burst: false,
+                ht_signal: None,
+                he_su_signal: None,
+            },
+            &reports,
+            &stop,
+        )?;
+        let bytes = clips.bytes();
+        assert!(bytes > 0);
+        let release = release_iq(
+            &segment,
+            &detection,
+            ReleaseEvidence {
+                event_clips: Some(&clips),
+                ..ReleaseEvidence::default()
+            },
+            &reports,
+            &stop,
+        )?
+        .unwrap();
+        release.confirmation?;
+        let mut record = Record::admitted(segment, 0.0);
+        record.detection = Some(detection);
+        record.event_clips = Some(clips);
+        record.iq_release = Some(release.proof);
+        let mut prefix = RetiredPrefix::default();
+        prefix.retire(
+            &record,
+            &root.path().join("captures"),
+            &root.path().join("segments"),
+        )?;
+        prefix.verify(root.path())?;
+        let checkpoint: Value =
+            serde_json::from_slice(&fs::read(root.path().join("retired.json"))?)?;
+        assert_eq!(checkpoint["survey_candidates"]["components"], 1);
+        assert_eq!(checkpoint["expired_event_clips"], 1);
+        assert_eq!(checkpoint["expired_component_clips"], 1);
+        assert_eq!(checkpoint["expired_narrow_candidate_clips"], 0);
+        assert_eq!(checkpoint["expired_event_clip_bytes"], bytes);
+        assert!(!directory.exists() && !reports.exists());
+        Ok(())
     }
 
     #[test]
@@ -473,6 +572,18 @@ mod tests {
         assert_eq!(fs::read(directory.join(RECEIPT_NAME)).unwrap(), receipt);
         let (value, digest) =
             report::read_json_with_sha256(&report_dir.join("release.json")).unwrap();
+        assert_eq!(value["schema_version"], 2);
+        assert_eq!(
+            value["center_frequency_hz"],
+            segment.source.center_frequency_hz
+        );
+        assert_eq!(
+            value["survey_candidates"]["components"],
+            detection.component_count
+        );
+        assert!(value.get("validated_wifi_packets").is_none());
+        assert!(value.get("validated_bluetooth_packets").is_none());
+        assert!(value.get("validated_ieee802154_frames").is_none());
         assert_eq!(value["index"], 0);
         assert_eq!(value["first_sample_ns"], -101);
         assert_eq!(value["witness_start_ns"], segment.receipt.witness_start_ns);

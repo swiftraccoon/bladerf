@@ -5,8 +5,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use cairo::{Context as CairoContext, Format, ImageSurface};
 use clap::Args;
-use plotters::prelude::{BLUE, BitMapBackend, ChartBuilder, IntoDrawingArea, LineSeries, WHITE};
+use plotters::prelude::{BLUE, ChartBuilder, IntoDrawingArea, LineSeries, WHITE};
+use plotters_cairo::CairoBackend;
 use rustfft::{FftPlanner, num_complex::Complex};
 use serde::{Deserialize, Serialize};
 
@@ -290,8 +292,14 @@ fn render_png(spectrum: &Spectrum, input: &Path, output: &Path) -> Result<()> {
         .collect();
     let minimum_db = db_values.iter().copied().fold(f64::INFINITY, f64::min);
     let maximum_db = db_values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let size = (1760u16, 800u16);
+    let surface = ImageSurface::create(Format::Rgb24, i32::from(size.0), i32::from(size.1))
+        .context("allocate PSD image")?;
     {
-        let drawing = BitMapBackend::new(temporary.path(), (1760, 800)).into_drawing_area();
+        let context = CairoContext::new(&surface).context("create PSD drawing context")?;
+        let drawing = CairoBackend::new(&context, (u32::from(size.0), u32::from(size.1)))
+            .context("create PSD drawing backend")?
+            .into_drawing_area();
         drawing.fill(&WHITE).context("initialize PNG plot")?;
         let title = format!(
             "{} — {} — {} MS/s",
@@ -332,8 +340,11 @@ fn render_png(spectrum: &Spectrum, input: &Path, output: &Path) -> Result<()> {
                 &BLUE,
             ))
             .context("draw PSD trace")?;
-        drawing.present().context("encode PNG plot")?;
+        drawing.present().context("finish PSD drawing")?;
     }
+    surface
+        .write_to_png(&mut temporary.as_file())
+        .context("encode PNG plot")?;
     temporary
         .persist_noclobber(output)
         .map_err(|error| error.error)
@@ -447,7 +458,15 @@ mod tests {
         render_png(&spectrum, &input, &output)?;
         let bytes = fs::read(&output)?;
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-        assert!(bytes.len() > 1024);
+        let mut image = ImageSurface::create_from_png(&mut bytes.as_slice())?;
+        assert_eq!((image.width(), image.height()), (1760, 800));
+        // Cairo represents RGB24 and ARGB32 pixels as native-endian words.
+        // A populated blue series distinguishes a plotted spectrum from an
+        // otherwise valid blank canvas or a text-only chart.
+        assert!(image.data()?.as_chunks::<4>().0.iter().any(|pixel| {
+            let rgb = u32::from_ne_bytes(*pixel);
+            rgb & 0xff > 128 && (rgb >> 16) & 0xff < 64
+        }));
         assert!(render_png(&spectrum, &input, &output).is_err());
         assert_eq!(fs::read(&output)?, bytes);
         assert!(ensure_png_path(&input).is_err());

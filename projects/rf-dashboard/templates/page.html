@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#18251f">
+  <meta name="htmx-config" content='{"allowEval":false,"includeIndicatorStyles":false,"allowScriptTags":false}'>
+  <title>Live monitor · RF Observatory</title>
+  <link rel="stylesheet" href="/assets/console.css">
+  <script src="/assets/htmx.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#monitor">Skip to live monitor</a>
+  <header class="masthead">
+    <div class="wrap masthead-inner">
+      <a class="brand" href="/" aria-label="RF Observatory home">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span>RF Observatory</span>
+      </a>
+      <nav aria-label="Dashboard sections">
+        <a href="#receiver-panel">RX1 activity</a>
+        <a href="#packets">Packets</a><a href="/archive">Archive</a>
+      </nav>
+      <span class="receiver-tag"><span aria-hidden="true"></span>bladeRF / RX1</span>
+    </div>
+  </header>
+  <main class="wrap main" id="monitor" tabindex="-1">
+    {% block live %}{% include "live.html" %}{% endblock %}
+  </main>
+</body>
+</html>

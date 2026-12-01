@@ -47,7 +47,9 @@ fn saved_iq_identifies_an_inverted_fixed_part_broadcast() {
     let result = Command::new(env!("CARGO_BIN_EXE_rf-observatory"))
         .current_dir(directory.path())
         .args([
-            "identify-dect",
+            "identify",
+            "iq",
+            "dect",
             "base.sc16q11",
             "--center-hz",
             CHANNEL_HZ,

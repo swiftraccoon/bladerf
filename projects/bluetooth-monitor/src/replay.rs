@@ -533,27 +533,17 @@ fn validate_input(args: &ReplayIq) -> Result<ValidatedInput> {
     })
 }
 
-pub(crate) fn check_patch(root: &Path) -> Result<()> {
+pub(crate) fn check_patch(root: &Path, source: &Path) -> Result<()> {
     // Later Coded scan patches change the application and protocol hunks.
     // Check the file reader hunk from the decoder root, even for source archives.
-    let status = Command::new("git")
-        .env("GIT_CEILING_DIRECTORIES", root.join("repos"))
-        .arg("-C")
-        .arg(root.join(Engine::BlueDragon.source()))
-        .args([
-            "apply",
-            "--reverse",
-            "--check",
-            "--include=crates/sdr/src/file.rs",
-        ])
-        .arg(root.join(OFFLINE_PATCH))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("check Blue Dragon SC16_Q11 file reader")?;
     ensure!(
-        status.success(),
-        "required Blue Dragon SC16_Q11 file-reader changes are missing; follow the project build instructions"
+        crate::patch_applied(
+            source,
+            &root.join(OFFLINE_PATCH),
+            Some("crates/sdr/src/file.rs")
+        )?,
+        "required Blue Dragon SC16_Q11 file-reader changes are missing from {}; follow the project build instructions",
+        source.display()
     );
     Ok(())
 }
@@ -714,7 +704,7 @@ pub(crate) fn run(
     let output = root.join(output_path(
         args.output.as_deref(),
         "artifacts/bluetooth-replay",
-    ));
+    )?);
     new_directory(&output)?;
     let output = output.canonicalize()?;
     let candidates = output.join("candidates.pcap");

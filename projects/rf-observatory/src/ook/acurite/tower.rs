@@ -14,7 +14,7 @@ pub(super) fn decode_payload(bytes: &[u8; 7], channel: u8) -> Option<Reading> {
     if humidity > 100 && humidity != 127 {
         return None;
     }
-    let temperature = (u16::from(bytes[4] & 0x7f) << 7) | u16::from(bytes[5] & 0x7f);
+    let temperature = (i16::from(bytes[4] & 0x7f) << 7) | i16::from(bytes[5] & 0x7f);
     // The specified -40 to 70 °C range is encoded in tenths with a 100 °C offset.
     if !(600..=1700).contains(&temperature) {
         return None;
@@ -23,6 +23,9 @@ pub(super) fn decode_payload(bytes: &[u8; 7], channel: u8) -> Option<Reading> {
         id: u16::from_be_bytes([bytes[0] & 0x3f, bytes[1]]),
         channel,
         body: *bytes,
+        battery_ok: bytes[2] & 0x40 != 0,
+        temperature_deci_c: temperature - 1000,
+        humidity_percent: (humidity <= 100).then_some(humidity),
     })
 }
 
@@ -39,6 +42,9 @@ mod tests {
             id: 0x14a3,
             channel: 0,
             body: VALID_PAYLOAD,
+            battery_ok: true,
+            temperature_deci_c: 234,
+            humidity_percent: Some(45),
         });
         assert_eq!(decode_payload(&VALID_PAYLOAD, 0), expected);
         let mut missing_humidity = VALID_PAYLOAD;
@@ -48,6 +54,7 @@ mod tests {
             Some(Reading::AcuriteTower {
                 id: 0x14a3,
                 channel: 0,
+                humidity_percent: None,
                 ..
             })
         ));
